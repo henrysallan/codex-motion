@@ -17,7 +17,7 @@ export type ToIngest =
   | { type: 'probe'; jobId: number; file: File }
   | { type: 'build'; jobId: number; id: string }
   | { type: 'cancel'; jobId: number }
-  // Rebuild from an original already in OPFS (an interrupted ingest).
+  // Rebuild from an original already in OPFS (an interrupted or failed ingest).
   | { type: 'resume'; jobId: number; id: string; path: string; name: string; mime: string };
 
 export type FromIngest =

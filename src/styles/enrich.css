@@ -44,6 +44,18 @@
   color: var(--red);
 }
 
+.enrich-failed {
+  margin-bottom: 12px;
+}
+
+.enrich-failed .enrich-status {
+  margin-top: 0;
+}
+
+.enrich-failed .btn {
+  margin-top: 8px;
+}
+
 .enrich-feed {
   display: flex;
   align-items: center;

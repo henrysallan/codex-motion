@@ -1,15 +1,17 @@
 // The uploader's own controls in an upload's details: the link it came from,
 // which Enrich reads for project details while it tags the clip's frames,
 // whether the clip shows in everyone's Feed, and deleting it. Uploads stay
-// in their collections only until shared.
+// in their collections only until shared. A clip that couldn't be
+// processed (an empty frame on the canvas) says why, and can go again.
 
-import { Sparkles, Trash2 } from 'lucide-react';
+import { RotateCcw, Sparkles, Trash2 } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import type { AssetRecord } from '../../data/model.ts';
 import { Button } from '../../ui/controls.tsx';
 import { deleteUpload } from '../deleteUpload.ts';
 import { enrichUpload, setInFeed, useEnrich } from '../enrich.ts';
 import { plural } from '../format.ts';
+import { canRetry, retryIngest } from '../ingest.ts';
 import { useStore } from '../store.ts';
 import { toast } from '../toasts.tsx';
 import { useAssetMeta } from './meta.ts';
@@ -39,7 +41,7 @@ function Controls({ asset, cloud }: { asset: AssetRecord; cloud: boolean }) {
   };
 
   let status: { text: string; error?: boolean } | null = null;
-  if (!ready) status = { text: 'Enrich is available once the clip finishes processing.' };
+  if (asset.status === 'processing') status = { text: 'Enrich is available once the clip finishes processing.' };
   else if (state?.step === 'frames') status = { text: 'Reading frames…' };
   else if (state?.step === 'page') status = { text: url.trim() ? 'Reading the page and tagging…' : 'Tagging…' };
   else if (state?.step === 'error') status = { text: state.message ?? 'Enrich failed', error: true };
@@ -51,6 +53,7 @@ function Controls({ asset, cloud }: { asset: AssetRecord; cloud: boolean }) {
   return (
     <section className="info-section enrich">
       <h3>Your upload</h3>
+      {asset.status === 'error' && <ProcessingFailed asset={asset} />}
       {cloud && (
         <>
           <form className="enrich-form" onSubmit={submit}>
@@ -83,6 +86,26 @@ function Controls({ asset, cloud }: { asset: AssetRecord; cloud: boolean }) {
       <p className="enrich-hint">{asset.inFeed ? (cloud ? 'Everyone sees it in the Feed and in search.' : 'It shows in the Feed and in search.') : 'Only in your collections.'}</p>
       <DeleteUpload asset={asset} cloud={cloud} />
     </section>
+  );
+}
+
+// Its proxies weren't built, so there's nothing to show. The original is
+// kept on the device that added it, which can build them again.
+function ProcessingFailed({ asset }: { asset: AssetRecord }) {
+  const retry = canRetry(asset);
+  return (
+    <div className="enrich-failed">
+      <p className="enrich-status error" role="status">
+        Couldn’t process this clip{asset.error ? ` (${asset.error.replace(/\.$/, '')})` : ''}.
+        {retry ? '' : ' Its file isn’t on this device: delete it and add it again.'}
+      </p>
+      {retry && (
+        <Button size="sm" onClick={() => retryIngest(asset.id)}>
+          <RotateCcw size={12} />
+          Try again
+        </Button>
+      )}
+    </div>
   );
 }
 

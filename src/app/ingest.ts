@@ -241,22 +241,34 @@ export async function uploadPending(): Promise<void> {
   for (const a of Object.values(useStore.getState().assets)) await upload(a.id);
 }
 
+// Builds an upload's proxies again from the original it saved in OPFS.
+function rebuild(a: AssetRecord & { original: NonNullable<AssetRecord['original']> }): void {
+  const jobId = nextJob++;
+  active.set(jobId, { id: a.id, blobUrl: null, name: a.name });
+  const path = a.original.url.replace(/^opfs:/, '');
+  const ext = path.split('.').pop() ?? '';
+  const image = /^(gif|png|jpe?g|webp|avif)$/.test(ext);
+  const mime = image ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : `video/${ext === 'mov' ? 'quicktime' : ext}`;
+  const { error: _, ...rest } = a;
+  // The blob URL it played from is gone; play the saved original meanwhile.
+  upsertAsset({ ...rest, status: 'processing', progress: 0, ...(image ? {} : { l1: { ...a.l1, url: a.original.url } }) });
+  send({ type: 'resume', jobId, id: a.id, path, name: `${a.name}.${ext}`, mime });
+}
+
 // Picks up ingests a closed tab left unfinished, from originals in OPFS.
 export function resumeIngests(): void {
   for (const a of Object.values(useStore.getState().assets)) {
     if (a.origin !== 'upload' || a.status !== 'processing') continue;
-    if (!a.original) {
-      upsertAsset({ ...a, status: 'error', error: 'The upload was interrupted before the file was saved.' });
-      continue;
-    }
-    const jobId = nextJob++;
-    active.set(jobId, { id: a.id, blobUrl: null, name: a.name });
-    const path = a.original.url.replace(/^opfs:/, '');
-    const ext = path.split('.').pop() ?? '';
-    const image = /^(gif|png|jpe?g|webp|avif)$/.test(ext);
-    const mime = image ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : `video/${ext === 'mov' ? 'quicktime' : ext}`;
-    // The blob URL died with the old tab; play the saved original meanwhile.
-    if (!image) upsertAsset({ ...a, l1: { ...a.l1, url: a.original.url } });
-    send({ type: 'resume', jobId, id: a.id, path, name: `${a.name}.${ext}`, mime });
+    if (a.original) rebuild({ ...a, original: a.original });
+    else upsertAsset({ ...a, status: 'error', error: 'The upload was interrupted before the file was saved.' });
   }
+}
+
+// Whether an upload that failed to process can go again on this device:
+// its original is saved here (it never reached the cloud).
+export const canRetry = (a: AssetRecord): boolean => a.origin === 'upload' && a.status === 'error' && !!a.original && !a.uploaded;
+
+export function retryIngest(id: string): void {
+  const a = useStore.getState().assets[id];
+  if (a?.original && canRetry(a)) rebuild({ ...a, original: a.original });
 }

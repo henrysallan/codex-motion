@@ -3,10 +3,16 @@
 //   1. probe and content-hash it, and report back so the main thread can
 //      place it (or link to an existing copy) straight away;
 //   2. on "build": write the original to OPFS first, so an interrupted
-//      build can resume from it on the next open;
+//      or failed build can start again from it;
 //   3. decode once, feeding every frame to the L1 and L2 encoders (H.264,
 //      1 s keyframes, through mediabunny) and the L0 sprite sampler;
 //   4. write L0, L1 and L2 to OPFS and report their paths.
+//
+// The proxies are constant-quality where the encoder can do it. Only the
+// hardware H.264 encoder can, and Chrome doesn't always get it: then its
+// software encoder turns the settings down ("Unsupported configuration
+// parameters."), though isConfigSupported said yes. A build whose encoder
+// gives up goes again at a set bitrate, which either encoder takes.
 //
 // Videos go through mediabunny; GIFs and stills through ImageDecoder, as
 // clips (a still is a one-frame, one-second loop).
@@ -19,9 +25,8 @@ import {
   Input,
   Mp4OutputFormat,
   Output,
-  QUALITY_HIGH,
-  QUALITY_MEDIUM,
-  type Quality,
+  Quality,
+  type QualityLevel,
   VideoSample,
   VideoSampleSink,
   VideoSampleSource,
@@ -109,13 +114,25 @@ interface Proxy {
   height: number;
 }
 
-async function proxy(meta: ProbeResult, height: number, quality: Quality): Promise<Proxy> {
+// An encoder giving up, as opposed to the file not decoding: worth another go.
+class EncoderFailed extends Error {}
+
+async function encoding<T>(work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (e) {
+    throw new EncoderFailed(e instanceof Error ? e.message : String(e), { cause: e });
+  }
+}
+
+// `bitrate`: a set bitrate for `level` even where constant quality is on offer.
+async function proxy(meta: ProbeResult, height: number, level: QualityLevel, bitrate: boolean): Promise<Proxy> {
   const h = even(height);
   const w = even((h * meta.width) / meta.height);
   const codec = (await canEncodeVideo('avc', { width: w, height: h })) ? 'avc' : 'vp9';
   const source = new VideoSampleSource({
     codec,
-    quality,
+    quality: new Quality({ quality: level, preferBitrate: bitrate }),
     keyFrameInterval: 1,
     sizeChangeBehavior: 'passThrough',
     transform: { width: w, height: h, fit: 'fill' },
@@ -128,7 +145,7 @@ async function proxy(meta: ProbeResult, height: number, quality: Quality): Promi
 
 async function finishProxy(p: Proxy, path: string): Promise<VideoRendition> {
   p.source.close();
-  await p.output.finalize();
+  await encoding(p.output.finalize());
   const bytes = p.output.target.buffer!;
   await writeFile(path, bytes);
   // URLs are storage keys; the same path in OPFS and in cloud storage.
@@ -187,71 +204,121 @@ class SpriteBuilder {
 
 // ---- build ---------------------------------------------------------------------
 
-async function build(jobId: number, id: string, job: Job): Promise<void> {
-  const { file, meta } = job;
-  const dir = `media/${id}`;
-  const ext = (file.name.match(/\.(\w+)$/)?.[1] ?? 'bin').toLowerCase();
-  const originalPath = `${dir}/original.${ext}`;
-  await writeFile(originalPath, file);
-  post({ type: 'original', jobId, url: originalPath, bytes: file.size });
+interface Built {
+  duration: number;
+  l0: SpriteRendition;
+  l1: VideoRendition;
+  l2: VideoRendition | null;
+}
 
-  const l1Height = Math.min(480, meta.height);
-  const wantL2 = meta.height >= 600;
-  const l1 = await proxy(meta, l1Height, QUALITY_MEDIUM);
-  const l2 = wantL2 ? await proxy(meta, Math.min(1080, meta.height), QUALITY_HIGH) : null;
-  const outputs = l2 ? [l1, l2] : [l1];
-  let duration = meta.duration;
-  let sprite: SpriteBuilder;
+type Add = (sample: VideoSample) => Promise<void>;
 
-  if (meta.kind === 'image') {
+async function decodeImage(jobId: number, { file, meta }: Job, add: Add): Promise<{ sprite: SpriteBuilder; duration: number }> {
+  // Durations first (needed to place sprite samples), then encode.
+  const decoded: { image: VideoFrame; t: number; d: number }[] = [];
+  try {
     const dec = new ImageDecoder({ data: file.stream(), type: file.type });
-    await dec.tracks.ready;
-    await dec.completed;
-    const frames = dec.tracks.selectedTrack?.frameCount ?? 1;
-    // Durations first (needed to place sprite samples), then encode.
-    const decoded: { image: VideoFrame; t: number; d: number }[] = [];
-    let t = 0;
-    for (let i = 0; i < frames; i++) {
-      const { image } = await dec.decode({ frameIndex: i });
-      const d = frames === 1 ? 1 : Math.max(0.02, (image.duration ?? 100_000) / 1e6);
-      decoded.push({ image, t, d });
-      t += d;
+    let duration = 0;
+    try {
+      await dec.tracks.ready;
+      await dec.completed;
+      const frames = dec.tracks.selectedTrack?.frameCount ?? 1;
+      for (let i = 0; i < frames; i++) {
+        const { image } = await dec.decode({ frameIndex: i });
+        const d = frames === 1 ? 1 : Math.max(0.02, (image.duration ?? 100_000) / 1e6);
+        decoded.push({ image, t: duration, d });
+        duration += d;
+      }
+    } finally {
+      dec.close();
     }
-    dec.close();
-    duration = t;
-    sprite = new SpriteBuilder(meta.width, meta.height, duration, Math.min(L0_MAX_FRAMES, frames));
+    const sprite = new SpriteBuilder(meta.width, meta.height, duration, Math.min(L0_MAX_FRAMES, decoded.length));
     for (let i = 0; i < decoded.length; i++) {
-      const { image, t: ts, d } = decoded[i];
-      const sample = new VideoSample(image, { timestamp: ts, duration: d });
-      for (const o of outputs) await o.source.add(sample);
-      sprite.consider(image, ts, d);
-      sample.close();
-      image.close();
+      const { image, t, d } = decoded[i];
+      const sample = new VideoSample(image, { timestamp: t, duration: d });
+      try {
+        await add(sample);
+        sprite.consider(image, t, d);
+      } finally {
+        sample.close();
+        image.close();
+      }
       post({ type: 'progress', jobId, progress: (i + 1) / decoded.length });
     }
-  } else {
-    const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
+    return { sprite, duration };
+  } finally {
+    for (const { image } of decoded) image.close();
+  }
+}
+
+async function decodeVideo(jobId: number, { file, meta }: Job, add: Add): Promise<{ sprite: SpriteBuilder; duration: number }> {
+  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
+  try {
     const track = (await input.getPrimaryVideoTrack())!;
     const start = await track.getFirstTimestamp();
     const total = Math.max(1, Math.round(meta.duration * meta.fps));
-    sprite = new SpriteBuilder(meta.width, meta.height, duration, Math.min(L0_MAX_FRAMES, total));
+    const sprite = new SpriteBuilder(meta.width, meta.height, meta.duration, Math.min(L0_MAX_FRAMES, total));
     let n = 0;
     for await (const sample of new VideoSampleSink(track).samples()) {
-      const t = sample.timestamp - start;
-      sample.setTimestamp(t);
-      for (const o of outputs) await o.source.add(sample);
-      sprite.consider(sample, t, sample.duration || 1 / meta.fps);
-      sample.close();
+      try {
+        const t = sample.timestamp - start;
+        sample.setTimestamp(t);
+        await add(sample);
+        sprite.consider(sample, t, sample.duration || 1 / meta.fps);
+      } finally {
+        sample.close();
+      }
       if (++n % 15 === 0) post({ type: 'progress', jobId, progress: Math.min(0.99, n / total) });
     }
+    return { sprite, duration: meta.duration };
+  } finally {
     input.dispose();
   }
+}
 
-  // Smallest first, as it would sync.
-  const l0r = await sprite.finish(`${dir}/l0.trl0`);
-  const l1r = await finishProxy(l1, `${dir}/l1.mp4`);
-  const l2r = l2 ? await finishProxy(l2, `${dir}/l2.mp4`) : null;
-  post({ type: 'done', jobId, duration, l0: l0r, l1: l1r, l2: l2r });
+// Decodes the clip once, feeding every frame to the proxy encoders and the
+// sprite sampler, and writes them into `dir`. `bitrate`: see proxy().
+async function encode(jobId: number, dir: string, job: Job, bitrate: boolean): Promise<Built> {
+  const { meta } = job;
+  const outputs: Proxy[] = [];
+  try {
+    outputs.push(await encoding(proxy(meta, Math.min(480, meta.height), 'medium', bitrate)));
+    if (meta.height >= 600) outputs.push(await encoding(proxy(meta, Math.min(1080, meta.height), 'high', bitrate)));
+    const add = async (sample: VideoSample) => {
+      for (const o of outputs) await encoding(o.source.add(sample));
+    };
+    const { sprite, duration } = meta.kind === 'image' ? await decodeImage(jobId, job, add) : await decodeVideo(jobId, job, add);
+    // Smallest first, as it would sync.
+    const l0 = await sprite.finish(`${dir}/l0.trl0`);
+    const l1 = await finishProxy(outputs[0], `${dir}/l1.mp4`);
+    const l2 = outputs[1] ? await finishProxy(outputs[1], `${dir}/l2.mp4`) : null;
+    return { duration, l0, l1, l2 };
+  } catch (e) {
+    // Let go of the encoders before anything goes again.
+    for (const o of outputs) await o.output.cancel().catch(() => {});
+    throw e;
+  }
+}
+
+// `resumed`: `job.file` is the original saved last time. Saving it again
+// would change the file under its own reads.
+async function build(jobId: number, id: string, job: Job, resumed = false): Promise<void> {
+  const dir = `media/${id}`;
+  if (!resumed) {
+    const ext = (job.file.name.match(/\.(\w+)$/)?.[1] ?? 'bin').toLowerCase();
+    const originalPath = `${dir}/original.${ext}`;
+    await writeFile(originalPath, job.file);
+    post({ type: 'original', jobId, url: originalPath, bytes: job.file.size });
+  }
+  let built: Built;
+  try {
+    built = await encode(jobId, dir, job, false);
+  } catch (e) {
+    if (!(e instanceof EncoderFailed)) throw e;
+    console.warn(`ingest ${id}: the encoder gave up (${e.message}); going again at a set bitrate`);
+    built = await encode(jobId, dir, job, true);
+  }
+  post({ type: 'done', jobId, ...built });
 }
 
 self.onmessage = async (e: MessageEvent<ToIngest>) => {
@@ -271,7 +338,7 @@ self.onmessage = async (e: MessageEvent<ToIngest>) => {
       const file = await (await fileHandle(msg.path, false)).getFile();
       const named = new File([file], msg.name, { type: msg.mime });
       const meta = await probe(named);
-      await build(msg.jobId, msg.id, { file: named, meta });
+      await build(msg.jobId, msg.id, { file: named, meta }, true);
     } else if (msg.type === 'cancel') {
       jobs.delete(msg.jobId);
     }
