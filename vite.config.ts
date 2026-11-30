@@ -4,16 +4,30 @@ import { defineConfig, loadEnv, type Plugin } from 'vite';
 
 type Handler = (request: Request) => Promise<Response>;
 
+// The env file keys apiRoutes copied into process.env. On globalThis because
+// Vite re-imports this file when it restarts.
+const copiedEnv: Set<string> = ((globalThis as { copiedEnv?: Set<string> }).copiedEnv ??= new Set());
+
 // Serves the Vercel Functions in api/ from the dev server: api/embed.ts with
 // the model weights the embed script already downloaded, api/enrich.ts with
 // the keys in .env.local. Each module exports a handler per HTTP method.
 function apiRoutes(): Plugin {
   return {
     name: 'api-routes',
+    config() {
+      // Vite prefers process.env to the env files, so drop the copies before
+      // it reads them again; otherwise an edit to .env.local never lands.
+      for (const k of copiedEnv) delete process.env[k];
+      copiedEnv.clear();
+    },
     configureServer(server) {
       process.env.EMBED_CACHE_DIR ??= path.resolve('media/models');
       // Functions read their configuration from process.env, as on Vercel.
-      for (const [k, v] of Object.entries(loadEnv(server.config.mode, process.cwd(), ''))) process.env[k] ??= v;
+      for (const [k, v] of Object.entries(loadEnv(server.config.mode, process.cwd(), ''))) {
+        if (process.env[k] !== undefined) continue;
+        process.env[k] = v;
+        copiedEnv.add(k);
+      }
       for (const name of ['embed', 'enrich', 'unfurl']) {
         server.middlewares.use(`/api/${name}`, async (req, res) => {
           try {

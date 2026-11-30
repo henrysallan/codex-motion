@@ -64,6 +64,11 @@ registers them itself, with each clip's scraped metadata and AI tags (the
 `source` and `analysis` columns, too big for the SQL file). Leave those
 variables empty to run fully local.
 
+On a network that re-signs HTTPS (a company gateway such as Cloudflare
+WARP), Node rejects the gateway's certificate, so Enrich and the tagging
+scripts can't reach Anthropic (`SELF_SIGNED_CERT_IN_CHAIN`). Set
+`NODE_USE_SYSTEM_CA=1` so Node trusts what the system trusts.
+
 ### Scraping a site
 
 ```bash

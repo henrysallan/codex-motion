@@ -313,7 +313,17 @@ export async function POST(request: Request): Promise<Response> {
   } catch (e) {
     if (e instanceof Fail) return json({ error: e.message }, e.status);
     console.error('enrich failed', e);
-    const api = e instanceof Anthropic.APIError;
-    return json({ error: api ? `The model is unavailable right now (${e.status})` : 'Enrich failed' }, api ? 503 : 500);
+    if (!(e instanceof Anthropic.APIError)) return json({ error: 'Enrich failed' }, 500);
+    return json({ error: `The model is unavailable right now (${modelError(e)})` }, 503);
   }
+}
+
+// What went wrong talking to the model: its HTTP status, or, when the
+// request never got an answer (a connection error or a timeout), what the
+// network said.
+export function modelError(e: InstanceType<typeof Anthropic.APIError>): string {
+  if (e.status) return String(e.status);
+  const cause = e.cause as { code?: string; message?: string; cause?: { code?: string; message?: string } } | undefined;
+  const why = cause?.cause?.code ?? cause?.code ?? cause?.cause?.message ?? cause?.message;
+  return [e.message.replace(/\.$/, ''), why].filter(Boolean).join(': ');
 }
