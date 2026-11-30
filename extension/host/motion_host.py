@@ -6,30 +6,37 @@ chrome.runtime.connectNative('com.isthishenry.motion.host'). Messages are JSON, 
 with a 4-byte native-endian length prefix on stdin/stdout.
 
 Requests
-  {"cmd": "ping"}
+  {"cmd": "ping"}                       # checks yt-dlp too (slow); the installer's self-test
+  {"cmd": "hello"}                      # quick: is the helper here, which version, is ffmpeg there
   {"cmd": "download", "url": "...", "referer": "...", "outDir": "~/Downloads/motion.isthishenry",
    "browser": "chrome" | "none", "capture": {...},
    # posts/carousels only:
    "probe": true, "whole": false, "slide": {"index": 3, "count": 7}, "urlIndex": 3, "poster": "..."}
-  {"cmd": "tag", "file": "/abs/path.mp4", "capture": {...}}   # a file Chrome downloaded
-  {"cmd": "commit" | "abort", "file": "/abs/path.mp4", "tmp": "/abs/path.tag-tmp.mp4"}
+  {"cmd": "tag", "file": "/abs/incoming/x.mp4", "dest": "/abs/x.mp4", "capture": {...}}   # a file Chrome saved
+  {"cmd": "read", "file": "<a work copy>", "offset": 0, "size": 524288}
+  {"cmd": "forget", "file": "<a work copy>"}
 
 The capture is the page context the extension read (background.js
 buildCapture). It's written into each saved video's comment tag as JSON,
 with yt-dlp's metadata for that file added as "embed", so codex-motion can
-read it when the file is dropped in (src/app/capture.ts).
+read it when the file is dropped in (src/media/capture.ts).
 
 Responses
   {"type": "pong", "ytdlp": "/path/or/null", "ffmpeg": "/path/or/null", "version": "..."}
+  {"type": "hello", "version": 2, "ffmpeg": "/path/or/null", "ytdlp": "/path/or/null"}
   {"type": "started", "argv": [...]}
   {"type": "stage", "text": "reading post…"}
   {"type": "progress", "percent": 42.1, "item": "slide 3/7", "line": "[download]  42.1% of ..."}
   {"type": "log", "line": "..."}
-  {"type": "done", "ok": true, "file": "/abs/path.mp4", "files": [...], "note": "...", "code": 0}
-  {"type": "done", "ok": true, "file": "...", "pending": "/abs/path.tag-tmp.mp4"}   # tag: see "the capture, in the file"
+  {"type": "done", "ok": true, "file": "/abs/path.mp4", "files": [...], "copies": [...], "kept": [...], "note": "...", "code": 0}
+  {"type": "done", "ok": true, "file": "/abs/x.mp4", "copy": "<work copy>", "tagged": true}   # tag
+  {"type": "chunk", "ok": true, "data": "<base64>", "bytes": n, "size": total, "eof": false}  # read
   {"type": "done", "ok": false, "error": "...", "code": 1}
+
+Where files go: see "the work folder" below.
 """
 
+import base64
 import json
 import os
 import re
@@ -56,6 +63,21 @@ EXTRA_PATHS = [
 DEFAULT_OUT_DIR = os.path.expanduser("~/Downloads/motion.isthishenry")
 FILE_MARKER = "MOTION_FILE="
 INFO_MARKER = "MOTION_INFO="
+# What "hello" answers; the extension checks it before relying on newer commands.
+HELPER_VERSION = 2
+
+# --- the work folder -------------------------------------------------------
+#
+# Chrome launches the helper as an app of its own as far as macOS privacy
+# goes. In a Downloads folder Chrome made, the helper itself may check that
+# a file is there but not read, rename, replace or copy it; ffmpeg, which
+# it runs, may read Chrome's files and create new ones beside them. So every
+# save is put together in this folder (downloaded, converted, tagged), and
+# ffmpeg writes the finished file into Downloads as a new file ("publish").
+# The copy left here is what the extension reads back for codex-motion;
+# "forget" removes it, and anything a day old goes when the helper starts.
+WORK_DIR = os.path.expanduser("~/Library/Caches/motion.isthishenry")
+WORK_MAX_AGE = 24 * 3600
 
 # What the capture keeps of yt-dlp's metadata: who posted it, when, and what
 # they said. Counts (views, likes) are left out: they change between saves,
@@ -114,7 +136,8 @@ def read_message():
 
 
 def send(obj):
-    if obj.get("type") != "progress":
+    # Progress and file chunks would fill the log.
+    if obj.get("type") not in ("progress", "chunk"):
         log(f"→ {json.dumps(obj)[:400]}")
     data = json.dumps(obj).encode("utf-8")
     sys.stdout.buffer.write(struct.pack("@I", len(data)))
@@ -135,6 +158,10 @@ def cmd_ping():
         except Exception as exc:  # noqa: BLE001
             version = f"error: {exc}"
     send({"type": "pong", "ytdlp": ytdlp, "ffmpeg": which("ffmpeg"), "version": version})
+
+
+def cmd_hello():
+    send({"type": "hello", "version": HELPER_VERSION, "ffmpeg": which("ffmpeg"), "ytdlp": which("yt-dlp")})
 
 
 def format_args(ytdlp, out_dir):
@@ -214,11 +241,16 @@ def first_error(tail, code):
     return next((l for l in reversed(tail) if "ERROR" in l), tail[-1] if tail else f"yt-dlp exited {code}")
 
 
-def finish(msg, files, note=None, extras=None):
-    """Make every file QuickTime-compatible, write the capture into it, then
-    report success. `extras` holds, per file, what the capture gains for it:
-    yt-dlp's metadata ("embed") and, in a carousel, which slide it is."""
-    final = []
+def finish(msg, files, out_dir, note=None, extras=None):
+    """Make every file (in the work folder) QuickTime-compatible, write the
+    capture into it, publish it to `out_dir`, then report success. `extras`
+    holds, per file, what the capture gains for it: yt-dlp's metadata
+    ("embed") and, in a carousel, which slide it is.
+
+    "files" are where the saves ended up, "copies" the work copies the
+    extension may read back, and "kept" the ones it mustn't forget: saves
+    that couldn't be published, which are only there."""
+    final, copies, kept, notes = [], [], [], [note] if note else []
     for i, f in enumerate(files):
         if msg.get("quicktime", True) and not is_image(f):
             f, qt_note = ensure_quicktime(f)
@@ -230,8 +262,16 @@ def finish(msg, files, note=None, extras=None):
             tag_note = write_capture(f, {**capture, **extra})
             if tag_note:
                 safe_send({"type": "log", "line": tag_note})
-        final.append(f)
-    send({"type": "done", "ok": True, "file": final[0] if final else None, "files": final, "note": note, "code": 0})
+        dest, pub_note = publish(f, os.path.join(out_dir, os.path.basename(f)))
+        if pub_note:
+            notes.append(f"{pub_note}; it's in {f}")
+            kept.append(f)
+        final.append(dest or f)
+        copies.append(f)
+    send({
+        "type": "done", "ok": True, "file": final[0] if final else None, "files": final,
+        "copies": copies, "kept": kept, "note": " ".join(notes) or None, "code": 0,
+    })
 
 
 def cmd_download(msg):
@@ -249,13 +289,18 @@ def cmd_download(msg):
         return
 
     out_dir = os.path.expanduser(msg.get("outDir") or DEFAULT_OUT_DIR)
-    os.makedirs(out_dir, exist_ok=True)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        send({"type": "done", "ok": False, "error": f"Couldn't make {out_dir}: {exc.strerror or exc}", "code": -1})
+        return
+    work = work_dir()
 
     if msg.get("probe"):
-        download_post(msg, ytdlp, out_dir)
+        download_post(msg, ytdlp, work, out_dir)
         return
 
-    argv = format_args(ytdlp, out_dir) + cookie_args(msg) + ["--no-playlist", "-o", "%(title)s.%(ext)s"]
+    argv = format_args(ytdlp, work) + cookie_args(msg) + ["--no-playlist", "-o", "%(title)s.%(ext)s"]
     referer = msg.get("referer")
     if referer and re.match(r"^https?://", referer):
         argv += ["--referer", referer]
@@ -264,8 +309,9 @@ def cmd_download(msg):
     send({"type": "started", "argv": argv})
     code, final_file, tail, info = run_ytdlp(argv)
     if code == 0:
-        finish(msg, [final_file] if final_file else [], extras=[{"embed": info} if info else None])
+        finish(msg, [final_file] if final_file else [], out_dir, extras=[{"embed": info} if info else None])
     else:
+        shutil.rmtree(work, ignore_errors=True)
         send({"type": "done", "ok": False, "error": first_error(tail, code), "code": code, "tail": tail[-8:]})
 
 
@@ -280,7 +326,7 @@ def cmd_download(msg):
 # then download each chosen slide from that saved metadata (--load-info-json)
 # so Instagram is only asked once.
 
-def download_post(msg, ytdlp, out_dir):
+def download_post(msg, ytdlp, work, out_dir):
     send({"type": "started", "argv": ["probe", msg["url"]]})
     safe_send({"type": "stage", "text": "reading post…"})
     probe = [ytdlp, "-J", "--ignore-no-formats-error", "--no-warnings"] + cookie_args(msg) + [msg["url"]]
@@ -325,7 +371,7 @@ def download_post(msg, ytdlp, out_dir):
                 path = os.path.join(tmp, f"entry{i}.json")
                 with open(path, "w", encoding="utf-8") as fh:
                     json.dump(entry, fh)
-                argv = format_args(ytdlp, out_dir) + [
+                argv = format_args(ytdlp, work) + [
                     "--load-info-json", path,
                     "-o", base.replace("%", "%%") + ".%(ext)s",
                 ]
@@ -343,17 +389,18 @@ def download_post(msg, ytdlp, out_dir):
             else:
                 safe_send({"type": "stage", "text": f"{item + ' · ' if item else ''}saving image…"})
                 try:
-                    files.append(save_image(entry, os.path.join(out_dir, base)))
+                    files.append(save_image(entry, os.path.join(work, base)))
                     extras.append(None)
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"{item or 'image'}: {exc}")
 
     if not files:
+        shutil.rmtree(work, ignore_errors=True)
         send({"type": "done", "ok": False, "error": "; ".join(errors) or "Nothing was saved.", "code": 1})
         return
     if errors:
         note = ((note + " ") if note else "") + f"{len(errors)} slide(s) failed: {errors[0]}"
-    finish(msg, files, note, extras)
+    finish(msg, files, out_dir, note, extras)
 
 
 def embed_fields(info):
@@ -551,14 +598,8 @@ def ensure_quicktime(path):
 #
 # Written as JSON into the comment tag (©cmt), with a stream copy: nothing is
 # re-encoded. codex-motion reads it back with mediabunny when the file is
-# dropped onto a board. Only MP4/MOV files carry it.
-#
-# ffmpeg writes a tagged copy beside the file, which then takes the file's
-# place. Chrome launches the helper as its own process as far as macOS
-# privacy is concerned, so in ~/Downloads it can create, rename and delete
-# its own files but not replace one Chrome saved. For those, "tag" answers
-# with the copy pending; the extension has Chrome remove its file, then
-# "commit" moves the copy into its place (or "abort" drops it).
+# dropped onto a board. Only MP4/MOV files carry it. All of this happens in
+# the work folder; publish() puts the result in Downloads.
 
 def capture_json(capture):
     """The capture as compact JSON, trimmed to CAPTURE_MAX."""
@@ -587,34 +628,52 @@ def remove_quietly(path):
         pass
 
 
-def tag_copy(path, capture):
-    """Writes a tagged copy of the file beside it. Returns (copy, None), or (None, note)."""
+def ffmpeg_copy(src, dest, capture=None):
+    """Writes `src` to `dest`, a new file, with ffmpeg: a stream copy, with
+    the capture in its comment tag when one is given (MP4/MOV only). Returns
+    None, or what went wrong."""
     ffmpeg = which("ffmpeg")
     if not ffmpeg:
-        return None, "Kept the file without its page details: ffmpeg is missing"
-    text = capture_json(capture)
-    if not text:
-        return None, "Kept the file without its page details: they were too large"
-    tmp = tagged_path(path)
-    # Some files carry data tracks (timecode) a copy can't remux; video and audio alone always can.
-    for maps in (["-map", "0"], ["-map", "0:v", "-map", "0:a?"]):
-        argv = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", path, *maps,
-                "-c", "copy", "-map_metadata", "0", "-metadata", f"comment={text}", "-movflags", "+faststart", tmp]
+        return "ffmpeg is missing"
+    meta = []
+    if capture is not None:
+        text = capture_json(capture)
+        if not text:
+            return "the page details were too large"
+        meta = ["-metadata", f"comment={text}"]
+    base = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", src]
+    if is_image(src):
+        attempts = [base + ["-c", "copy", "-update", "1", dest]]
+    else:
+        flags = ["-movflags", "+faststart"] if dest.lower().endswith(QT_EXT) else []
+        # Some files carry data tracks (timecode) a copy can't remux; video and audio alone always can.
+        attempts = [base + [*maps, "-c", "copy", "-map_metadata", "0", *meta, *flags, dest] for maps in (["-map", "0"], ["-map", "0:v", "-map", "0:a?"])]
+    error = "ffmpeg couldn't read or rewrite it"
+    for argv in attempts:
         try:
             res = subprocess.run(argv, capture_output=True, text=True, env=ENV, timeout=600)
         except Exception as exc:  # noqa: BLE001
-            remove_quietly(tmp)
-            return None, f"Kept the file without its page details: {exc}"
-        if res.returncode == 0 and os.path.isfile(tmp):
-            log(f"capture written: {tmp} ({len(text)} chars)")
-            return tmp, None
-        log(f"capture write failed ({' '.join(maps)}): {res.stderr[-600:]}")
-    remove_quietly(tmp)
-    return None, "Kept the file without its page details: ffmpeg couldn't read or rewrite it"
+            return str(exc)
+        if res.returncode == 0 and os.path.isfile(dest):
+            return None
+        log(f"ffmpeg copy {src} → {dest} failed: {res.stderr[-600:]}")
+        error = (res.stderr.strip().splitlines() or [error])[-1][:200]
+    return error
+
+
+def tag_copy(path, capture, dest=None):
+    """Writes a tagged copy of the file (beside it, unless `dest` says where).
+    Returns (copy, None), or (None, note)."""
+    dest = dest or tagged_path(path)
+    error = ffmpeg_copy(path, dest, capture)
+    if error:
+        return None, f"Kept the file without its page details: {error}"
+    log(f"capture written: {dest}")
+    return dest, None
 
 
 def write_capture(path, capture):
-    """Writes the capture into a file the helper saved. Returns a note when it couldn't."""
+    """Writes the capture into a file in the work folder. Returns a note when it couldn't."""
     if not path or not os.path.isfile(path) or not path.lower().endswith(QT_EXT):
         return None
     tmp, note = tag_copy(path, capture)
@@ -628,77 +687,121 @@ def write_capture(path, capture):
     return None
 
 
+def publish(src, dest):
+    """Puts a finished save from the work folder at `dest` in Downloads (or
+    beside it, when that name is taken) as a new file, written by ffmpeg.
+    Returns (path, None), or (None, what went wrong)."""
+    dest = unique_path(dest)
+    error = ffmpeg_copy(src, dest)
+    if error:
+        return None, f"Couldn't put {os.path.basename(dest)} in {os.path.dirname(dest)}: {error}"
+    return dest, None
+
+
 def cmd_tag(msg):
-    """Writes the capture into a file Chrome downloaded, or leaves the tagged
-    copy pending when the helper may not replace Chrome's file."""
-    path = msg.get("file")
-    capture = msg.get("capture")
+    """A file Chrome saved (in an incoming/ folder): the helper writes a
+    tagged copy into the work folder, publishes that at `dest`, and answers
+    with both. The extension then has Chrome remove its own file. If the page
+    details can't be written, the file is still published without them."""
+    path, dest, capture = msg.get("file"), msg.get("dest"), msg.get("capture")
     if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isfile(path):
         send({"type": "done", "ok": False, "error": "No such file", "code": -1})
         return
-    if not path.lower().endswith(QT_EXT):
-        send({"type": "done", "ok": False, "error": "Only MP4 and MOV files can carry page details", "code": -1})
+    if not isinstance(dest, str) or not os.path.isabs(dest) or not os.path.isdir(os.path.dirname(dest)):
+        send({"type": "done", "ok": False, "error": "No place to put it", "code": -1})
         return
-    if not isinstance(capture, dict):
-        send({"type": "done", "ok": False, "error": "No capture to write", "code": -1})
-        return
-    tmp, note = tag_copy(path, capture)
-    if not tmp:
-        send({"type": "done", "ok": False, "file": path, "error": note, "code": 1})
-        return
-    try:
-        os.replace(tmp, path)
-    except PermissionError:
-        log(f"may not replace {path}; the extension removes it, then commits {tmp}")
-        send({"type": "done", "ok": True, "file": path, "pending": tmp, "code": 0})
-        return
-    except OSError as exc:
-        remove_quietly(tmp)
-        send({"type": "done", "ok": False, "file": path, "error": f"Kept the file without its page details: {exc.strerror or exc}", "code": 1})
-        return
-    send({"type": "done", "ok": True, "file": path, "code": 0})
-
-
-def pending_pair(msg):
-    """The (copy, file) a commit or abort names, if the copy is the one tag left for that file."""
-    path, tmp = msg.get("file"), msg.get("tmp")
-    if not isinstance(path, str) or not isinstance(tmp, str) or not os.path.isabs(path):
-        return None
-    if tmp != tagged_path(path) or not os.path.isfile(tmp):
-        return None
-    return tmp, path
-
-
-def cmd_commit(msg):
-    """Moves a pending tagged copy into the place Chrome's file left."""
-    pair = pending_pair(msg)
-    if not pair:
-        send({"type": "done", "ok": False, "error": "No tagged copy waiting for that file", "code": -1})
-        return
-    tmp, path = pair
-    if os.path.exists(path):
-        send({"type": "done", "ok": False, "error": "The original is still there", "code": -1})
-        return
-    try:
-        os.rename(tmp, path)
-    except OSError:
-        # A copy is a new file, which the helper may always make.
-        try:
-            shutil.copyfile(tmp, path)
-            remove_quietly(tmp)
-        except OSError as exc:
-            send({"type": "done", "ok": False, "file": tmp, "error": f"The tagged copy is at {os.path.basename(tmp)}: {exc.strerror or exc}", "code": 1})
+    copy = os.path.join(work_dir("tag-"), os.path.basename(dest))
+    tagged, note = False, None
+    if isinstance(capture, dict) and path.lower().endswith(QT_EXT):
+        made, note = tag_copy(path, capture, copy)
+        tagged = bool(made)
+    if not tagged:
+        error = ffmpeg_copy(path, copy)
+        if error:
+            shutil.rmtree(os.path.dirname(copy), ignore_errors=True)
+            send({"type": "done", "ok": False, "error": f"Couldn't read {os.path.basename(path)}: {error}", "code": 1})
             return
-    log(f"committed {path}")
-    send({"type": "done", "ok": True, "file": path, "code": 0})
+    final, pub_note = publish(copy, dest)
+    send({
+        "type": "done", "ok": True, "file": final, "copy": copy, "tagged": tagged,
+        "note": " ".join(n for n in (note, pub_note) if n) or None, "code": 0,
+    })
 
 
-def cmd_abort(msg):
-    """Drops a pending tagged copy (Chrome couldn't remove its file)."""
-    pair = pending_pair(msg)
-    if pair:
-        remove_quietly(pair[0])
-    send({"type": "done", "ok": True, "code": 0})
+# --- the work folder, kept tidy ------------------------------------------------
+
+def work_dir(prefix="save-"):
+    os.makedirs(WORK_DIR, exist_ok=True)
+    return tempfile.mkdtemp(prefix=prefix, dir=WORK_DIR)
+
+
+def in_work(path):
+    """`path`, resolved, if it's in the work folder; else None."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return None
+    real = os.path.realpath(path)
+    return real if real.startswith(os.path.realpath(WORK_DIR) + os.sep) else None
+
+
+def cmd_forget(msg):
+    """Drops a work copy the extension is done with, and its folder once empty."""
+    real = in_work(msg.get("file"))
+    if real:
+        remove_quietly(real)
+        folder = os.path.dirname(real)
+        if os.path.dirname(folder) == os.path.realpath(WORK_DIR):
+            try:
+                os.rmdir(folder)
+            except OSError:
+                pass
+    send({"type": "done", "ok": bool(real), "code": 0})
+
+
+def prune_work():
+    """Drops what saves left in the work folder over a day ago."""
+    try:
+        names = os.listdir(WORK_DIR)
+    except OSError:
+        return
+    cutoff = time.time() - WORK_MAX_AGE
+    for name in names:
+        path = os.path.join(WORK_DIR, name)
+        try:
+            if os.path.getmtime(path) < cutoff:
+                shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+        except OSError:
+            pass
+
+
+# --- reading a save back -------------------------------------------------------
+#
+# Signed in to codex-motion, the extension adds each save to a collection:
+# it reads the work copy back through the helper, a chunk per request
+# (Chrome takes at most 1 MB per message from a native host), and hands it
+# to a codex-motion tab. Only files in the work folder can be read.
+
+READ_MAX = 512 * 1024
+
+
+def cmd_read(msg):
+    offset, size = msg.get("offset", 0), msg.get("size", READ_MAX)
+    fail = lambda error: send({"type": "chunk", "ok": False, "error": error})  # noqa: E731
+    real = in_work(msg.get("file"))
+    if not real:
+        return fail("Only the helper's own copies of saves can be read back")
+    if not isinstance(offset, int) or offset < 0 or not isinstance(size, int) or not 0 < size <= READ_MAX:
+        return fail("Bad range")
+    try:
+        total = os.path.getsize(real)
+        with open(real, "rb") as fh:
+            fh.seek(offset)
+            data = fh.read(size)
+    except OSError as exc:
+        return fail(f"Couldn't read {os.path.basename(real)}: {exc.strerror or exc}")
+    send({
+        "type": "chunk", "ok": True, "data": base64.b64encode(data).decode("ascii"),
+        "bytes": len(data), "size": total, "eof": offset + len(data) >= total,
+    })
 
 
 def safe_send(obj):
@@ -715,6 +818,7 @@ def main():
         f"start python={sys.version.split()[0]} exe={sys.executable} script={os.path.abspath(__file__)} "
         f"cwd={os.getcwd()} PATH={ENV['PATH']}"
     )
+    prune_work()
     while True:
         try:
             msg = read_message()
@@ -726,17 +830,20 @@ def main():
             log("stdin closed, exiting")
             return
         cmd = msg.get("cmd")
-        log(f"← {json.dumps(msg)[:400]}")
+        if cmd != "read" or not msg.get("offset"):
+            log(f"← {json.dumps(msg)[:400]}")
         if cmd == "ping":
             cmd_ping()
+        elif cmd == "hello":
+            cmd_hello()
+        elif cmd == "forget":
+            cmd_forget(msg)
         elif cmd == "download":
             cmd_download(msg)
         elif cmd == "tag":
             cmd_tag(msg)
-        elif cmd == "commit":
-            cmd_commit(msg)
-        elif cmd == "abort":
-            cmd_abort(msg)
+        elif cmd == "read":
+            cmd_read(msg)
         else:
             safe_send({"type": "done", "ok": False, "error": f"Unknown command: {cmd}", "code": -1})
 

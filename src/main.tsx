@@ -11,6 +11,7 @@ import './styles/detail.css';
 import { createRoot } from 'react-dom/client';
 import { App } from './app/App.tsx';
 import { engine } from './app/engine.ts';
+import { installExtensionBridge } from './app/extension.ts';
 import { ingestFiles } from './app/ingest.ts';
 import './app/keys.ts';
 import { useStore } from './app/store.ts';
@@ -31,4 +32,6 @@ if (missing) {
   root.innerHTML = `<div class="empty-state"><h2>This browser can’t run codex-motion</h2><p>It needs ${missing}. Use a recent Chrome or Edge.</p></div>`;
 } else {
   createRoot(root).render(<App />);
+  // The Chrome extension hands its saves to this tab (src/app/extension.ts).
+  installExtensionBridge();
 }

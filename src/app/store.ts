@@ -333,6 +333,9 @@ export async function loadRemote(userId: string): Promise<void> {
   for (const a of snap.assets) {
     const mine = a.addedBy === userId || a.addedBy === 'local';
     if (a.origin === 'upload' && mine && (!assets[a.id] || !a.uploaded)) assets[a.id] = a;
+    // What the extension saved about a clip's page lives on this device only,
+    // for Enrich; the server's row doesn't have it.
+    else if (a.capture && assets[a.id] && !assets[a.id].capture) assets[a.id] = { ...assets[a.id], capture: a.capture };
   }
   let folders = ws.folders;
   let collections = ws.collections;

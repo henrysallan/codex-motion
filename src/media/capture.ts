@@ -19,7 +19,7 @@ import { isPlatform } from '../search/docs.ts';
 import type { AssetSource, Creator } from './library.ts';
 
 export const CAPTURE_KEY = 'motion.isthishenry';
-const VERSION = 1;
+const VERSION = 1 as const;
 
 export interface CapturePage {
   url: string;
@@ -72,6 +72,9 @@ export interface CaptureEmbed {
 }
 
 export interface Capture {
+  // The marker and format version, kept on every copy: the server reads a
+  // capture the app sends with toCapture too.
+  'motion.isthishenry': 1;
   // The post or page the video belongs to.
   url: string;
   page?: CapturePage;
@@ -198,6 +201,7 @@ export function toCapture(v: unknown): Capture | null {
   const mediaUrl = isObj(v.media) ? link(v.media.url) : undefined;
   const slide = isObj(v.slide) ? { index: num(v.slide.index), count: num(v.slide.count) } : null;
   return compact({
+    [CAPTURE_KEY]: VERSION,
     url,
     page: page(v.page, url),
     context: context(v.context),

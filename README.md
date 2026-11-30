@@ -261,7 +261,11 @@ age out on their own.
 toolbar icon, hover a video on any page, click to save it to
 `~/Downloads/motion.isthishenry/`, with the page's details inside the file
 for the app to read. Vimeo, Instagram, X, YouTube and other streamed
-players go through yt-dlp via a small native helper. Load the folder
+players go through yt-dlp via a small native helper. Signed in here, each
+save also goes straight into a collection (today's, in a Saved folder, by
+default), enriched: the extension hands it to an open codex-motion tab
+(`src/app/extension.ts`), and its side panel shows who's signed in and
+where saves go. Load the folder
 unpacked in `chrome://extensions`, or take the zip from the repo's
 Releases; `extension/README.md` has the install steps, and tagging
 `ext-v<version>` publishes a release.

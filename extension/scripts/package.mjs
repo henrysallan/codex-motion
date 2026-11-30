@@ -17,7 +17,7 @@ const ROOT = join(EXT, '..');
 const NAME = 'motion.isthishenry.chrome';
 
 // Everything else in extension/ (dev/, scripts/) is for working on it.
-const FILES = ['manifest.json', 'background.js', 'picker.js', 'providers.js', 'capture.js', 'icons', 'host/install.sh', 'host/motion_host.py', 'README.md'];
+const FILES = ['manifest.json', 'background.js', 'picker.js', 'providers.js', 'capture.js', 'app-bridge.js', 'panel.html', 'panel.js', 'panel.css', 'icons', 'host/install.sh', 'host/motion_host.py', 'README.md'];
 
 const { version } = JSON.parse(readFileSync(join(EXT, 'manifest.json'), 'utf8'));
 

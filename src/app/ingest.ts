@@ -13,7 +13,7 @@ import { type Reservation, refreshQuota, reserveUpload, uploadsTaken, useQuota }
 import { flush } from '../data/sync.ts';
 import { uploadAsset, uploadBytes } from '../data/upload.ts';
 import type { FromIngest, ProbeResult, ToIngest } from '../ingest/protocol.ts';
-import { captureSource } from '../media/capture.ts';
+import { type Capture, captureSource } from '../media/capture.ts';
 import { addAssets } from './actions.ts';
 import { enrichCaptured } from './enrich.ts';
 import { fileSize, plural } from './format.ts';
@@ -145,8 +145,10 @@ async function reserve(a: AssetRecord): Promise<boolean> {
 
 // ---- ingest -------------------------------------------------------------------------
 
-// Adds files to a collection at a canvas point.
-export async function ingestFiles(files: File[], collectionId: string, at: { x: number; y: number }): Promise<void> {
+// Adds files to a collection at a canvas point (by default, below what's
+// there). Resolves with the ids of the clips it placed. `capture` stands in
+// for one a file doesn't carry (the extension sends what its picker read).
+export async function ingestFiles(files: File[], collectionId: string, at?: { x: number; y: number }, capture?: Capture): Promise<string[]> {
   const accepted = files.filter((f) => ACCEPT.test(f.type));
   const skipped = files.length - accepted.length;
   if (skipped) toast(`Skipped ${plural(skipped, 'file')} that isn't a video or image`);
@@ -188,8 +190,9 @@ export async function ingestFiles(files: File[], collectionId: string, at: { x: 
     const name = file.name.replace(/\.\w+$/, '');
     // A file the extension saved says where it came from; that shows as its
     // source until it's enriched.
-    const captured = meta.capture
-      ? { capture: meta.capture, source: captureSource(meta.capture, name), sourceUrl: meta.capture.url, sourceTitle: meta.capture.page?.title ?? file.name }
+    const cap = meta.capture ?? capture;
+    const captured = cap
+      ? { capture: cap, source: captureSource(cap, name), sourceUrl: cap.url, sourceTitle: cap.page?.title ?? file.name }
       : { sourceTitle: file.name };
     const record: AssetRecord = {
       id,
@@ -215,7 +218,9 @@ export async function ingestFiles(files: File[], collectionId: string, at: { x: 
   });
   if (full.length) toast(`Not enough upload space for ${full.length === 1 ? full[0] : plural(full.length, 'file')}${usage()}`);
   if (unavailable.length) toast(`Couldn't add ${unavailable.length === 1 ? unavailable[0] : plural(unavailable.length, 'file')}: someone else uploaded the same file and kept it private`);
-  if (ids.length) addAssets(collectionId, [...new Set(ids)], at);
+  const placed = [...new Set(ids)];
+  if (placed.length) addAssets(collectionId, placed, at);
+  return placed;
 }
 
 // Reserves an ingested asset's space, sends its files to cloud storage, then

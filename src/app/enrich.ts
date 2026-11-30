@@ -15,6 +15,7 @@ import { fetchAssetMeta } from '../data/remote.ts';
 import { accessToken, getSession } from '../data/supabase.ts';
 import { flush } from '../data/sync.ts';
 import { loadBytes } from '../engine/storage.ts';
+import { CAPTURE_KEY } from '../media/capture.ts';
 import type { AssetAnalysis, AssetSource } from '../media/library.ts';
 import { upsertAsset, useStore } from './store.ts';
 
@@ -102,7 +103,9 @@ export async function enrichUpload(a: AssetRecord, url: string, known: Pick<Asse
     const token = await accessToken();
     if (!token) throw new Error('Sign in to enrich clips');
     // Only while the link is still the one the extension saw.
-    const capture = a.capture && (!url.trim() || url.trim() === a.capture.url) ? a.capture : undefined;
+    // Marked as the server expects; clips saved before captures kept their
+    // marker don't have it.
+    const capture = a.capture && (!url.trim() || url.trim() === a.capture.url) ? { ...a.capture, [CAPTURE_KEY]: 1 } : undefined;
     const res = await fetch(config.enrichUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },

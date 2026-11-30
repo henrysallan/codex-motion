@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>motion.isthishenry panel fixture</title>
+<style>
+  .states { position: fixed; right: 12px; bottom: 12px; display: flex; flex-direction: column; gap: 4px; font: 12px system-ui; z-index: 10; }
+  .states button { padding: 4px 8px; }
+</style>
+</head>
+<body>
+<!-- The side panel (../panel.html) with a stubbed chrome.runtime answering as the background would.
+     Open http://localhost:8765/dev/panel.html?state=signed-in (or signed-out, remembered, stale, loading). -->
+<script>
+  const now = Date.now();
+  const recent = [
+    { id: '1', name: 'Halvar — TypeMates on Pinterest', status: 'adding', detail: 'Adding to codex-motion…', at: now - 5_000 },
+    { id: '2', name: 'Studio - Cabc123 - 2 of 3.mp4', status: 'added', detail: 'Added to Oct 30, 2026', at: now - 240_000 },
+    { id: '3', name: 'Wabi — Koto', status: 'downloaded', detail: 'In Downloads', at: now - 3_700_000 },
+    { id: '4', name: 'vimeo.com', status: 'failed', detail: 'yt-dlp failed (Vimeo 123): HTTP Error 401', at: now - 7_300_000 },
+  ];
+  const henry = { id: 'u1', name: 'Henry Allan', avatarUrl: null, color: '#e8590c' };
+  const STATES = {
+    'signed-in': {
+      ok: true, app: { origin: 'https://motion.isthishenry.com', answered: true, signedIn: true, loading: false }, user: henry, admin: true,
+      collections: [{ id: 'c0', name: 'Oct 30, 2026', folder: 'Saved' }, { id: 'c1', name: 'Brand refresh refs', folder: null }, { id: 'c2', name: 'Liquid chrome', folder: 'Moods' }],
+      today: { folder: 'Saved', name: 'Oct 30, 2026' }, destination: 'today', inFeed: true, remembered: henry, recent,
+    },
+    'signed-out': { ok: true, app: null, user: null, admin: false, collections: [], today: null, destination: 'today', inFeed: false, remembered: null, recent: [] },
+    remembered: { ok: true, app: null, user: null, admin: false, collections: [], today: null, destination: 'today', inFeed: false, remembered: henry, recent },
+    stale: { ok: true, app: { origin: 'https://motion.isthishenry.com', answered: false, signedIn: false, loading: false }, user: null, remembered: null, collections: [], recent: [] },
+    loading: { ok: true, app: { origin: 'http://localhost:5173', answered: true, signedIn: false, loading: true }, user: null, remembered: null, collections: [], recent: [] },
+  };
+  const current = new URLSearchParams(location.search).get('state') || 'signed-in';
+  window.sent = [];
+  window.chrome = {
+    runtime: {
+      async sendMessage(msg) {
+        window.sent.push(msg);
+        if (msg.type === 'motion:panel-state') return structuredClone(STATES[current]);
+        return { ok: true };
+      },
+      onMessage: { addListener() {} },
+    },
+  };
+  (async () => {
+    const html = await (await fetch('/panel.html')).text();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = '/panel.css';
+    document.head.append(css);
+    document.body.prepend(...doc.body.children);
+    const script = document.createElement('script');
+    script.src = '/panel.js';
+    document.body.append(script);
+    const picker = document.createElement('div');
+    picker.className = 'states';
+    for (const name of Object.keys(STATES)) {
+      const b = document.createElement('button');
+      b.textContent = name;
+      b.onclick = () => (location.search = `?state=${name}`);
+      picker.append(b);
+    }
+    document.body.append(picker);
+  })();
+</script>
+</body>
+</html>

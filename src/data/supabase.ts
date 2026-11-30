@@ -33,6 +33,11 @@ export function getSession(): Session | null {
   return state.session;
 }
 
+// Whether the stored session (or an OAuth redirect) has been read yet.
+export function authReady(): boolean {
+  return state.ready;
+}
+
 export function useAuth(): AuthState {
   return useSyncExternalStore(
     (cb) => {

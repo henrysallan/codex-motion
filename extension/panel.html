@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>motion.isthishenry</title>
+<link rel="stylesheet" href="panel.css" />
+</head>
+<body>
+<header class="brand"><span class="logo"></span><b>motion.isthishenry</b></header>
+<main>
+  <section id="account" class="card" aria-live="polite"></section>
+
+  <section id="where" class="card" hidden>
+    <label class="field" for="destination">Save to</label>
+    <select id="destination"></select>
+    <label class="switch">
+      <input type="checkbox" id="feed" />
+      <span>Show in the Feed</span>
+    </label>
+    <p class="hint" id="feed-hint"></p>
+  </section>
+
+  <section class="card how">
+    <p>Click the toolbar icon or press <kbd>⌥</kbd><kbd>⇧</kbd><kbd>V</kbd>, then click a video. <kbd>⇧</kbd>-click queues several.</p>
+  </section>
+
+  <section id="recent-wrap" hidden>
+    <h2>Recent</h2>
+    <ol id="recent"></ol>
+  </section>
+</main>
+<script src="panel.js"></script>
+</body>
+</html>
