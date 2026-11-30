@@ -18,7 +18,9 @@ export type ToSearch =
   // vector: the embedded text; undefined while it's on its way, null when
   // there is none. exclude: ids to leave out (null: none); sent only when
   // it changes.
-  | { type: 'query'; seq: number; query: SearchQuery; vector: Float32Array | null | undefined; exclude?: string[] | null }
+  // partial: the vector stands in for some of the query's text, the rest
+  // still embedding.
+  | { type: 'query'; seq: number; query: SearchQuery; vector: Float32Array | null | undefined; partial?: boolean; exclude?: string[] | null }
   // Metadata for the Feed's database view; answered once the bundle loads.
   | { type: 'describe'; ids: string[] };
 

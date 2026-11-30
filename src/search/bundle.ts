@@ -5,7 +5,10 @@
 //   <hash>.json        SearchBundle: per-clip text and facets, page records
 //                      shared by every clip on a page
 //   <hash>.vec         int8 image vectors, one per doc in `docs` order:
-//                      Float32 scales[count], then Int8 data[count * dims]
+//                      Float32 scales[count], then Int8 data[count * dims];
+//                      gzipped when the manifest says so (the CDN doesn't
+//                      compress binary), and named for its own content, so
+//                      a rebuild that changes only text keeps its URL
 //
 // The two content-hashed files never change, so they cache forever.
 
@@ -19,6 +22,14 @@ export interface SearchManifest {
   // Embedding model and width; text queries must embed with the same model.
   model: string | null;
   dims: number;
+  // How the vectors file is stored; absent: raw.
+  vectorsEncoding?: 'gzip';
+}
+
+// A vectors file's bytes, as the manifest says they're stored.
+export async function vectorBytes(res: Response, encoding: SearchManifest['vectorsEncoding']): Promise<ArrayBuffer> {
+  if (encoding !== 'gzip' || !res.body) return res.arrayBuffer();
+  return new Response(res.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
 }
 
 export interface SearchPage {

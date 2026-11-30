@@ -2,7 +2,7 @@
 // answers queries. Queries that arrive faster than they run collapse to the
 // latest, so typing never queues up stale searches.
 
-import { type SearchBundle, type SearchManifest, unpackVectors } from './bundle.ts';
+import { type SearchBundle, type SearchManifest, unpackVectors, vectorBytes } from './bundle.ts';
 import { type PoolDoc, type PoolItem, SearchIndex } from './engine.ts';
 import type { FromSearch, ToSearch } from './protocol.ts';
 
@@ -24,24 +24,44 @@ let extras: Map<string, PoolDoc> | null = null;
 
 const empty: SearchBundle = { version: 1, built: '', sites: {}, pages: [], docs: [] };
 
+// The text first: search starts on it while the vectors, eight times its
+// size, are still coming.
 async function load(manifestUrl: string, base: string): Promise<void> {
   const url = (key: string) => new URL(key, base).href;
+  let m: SearchManifest;
   try {
     const res = await fetch(manifestUrl, { cache: 'no-cache' });
     if (!res.ok) throw new Error(`no search index (${res.status})`);
-    const m = (await res.json()) as SearchManifest;
-    const [bundle, vec] = await Promise.all([
-      fetch(url(m.bundle)).then((r) => (r.ok ? (r.json() as Promise<SearchBundle>) : Promise.reject(new Error(`bundle ${r.status}`)))),
-      m.vectors ? fetch(url(m.vectors)).then((r) => (r.ok ? r.arrayBuffer() : null)) : null,
-    ]);
-    index = new SearchIndex(bundle, vec ? unpackVectors(vec, m.count, m.dims) : null);
-    post({ type: 'ready', info: { count: m.count, built: m.built, model: vec ? m.model : null, dims: m.dims } });
+    m = (await res.json()) as SearchManifest;
+    const vec = m.vectors
+      ? fetch(url(m.vectors)).then((r) => (r.ok ? vectorBytes(r, m.vectorsEncoding) : null)).catch(() => null)
+      : Promise.resolve(null);
+    const bundle = await fetch(url(m.bundle)).then((r) => (r.ok ? (r.json() as Promise<SearchBundle>) : Promise.reject(new Error(`bundle ${r.status}`))));
+    index = new SearchIndex(bundle, null);
+    post({ type: 'ready', info: { count: m.count, built: m.built, model: null, dims: 0 } });
+    ready();
+    void vec.then((buf) => {
+      if (!buf || !index) return;
+      try {
+        index.setVectors(unpackVectors(buf, m.count, m.dims));
+      } catch (e) {
+        post({ type: 'error', message: (e as Error).message });
+        return;
+      }
+      post({ type: 'ready', info: { count: m.count, built: m.built, model: m.model, dims: m.dims } });
+      stale = true;
+      schedule();
+    });
   } catch (e) {
     // Still searchable by name and format.
     index = new SearchIndex(empty, null);
     post({ type: 'error', message: (e as Error).message });
     post({ type: 'ready', info: { count: 0, built: null, model: null, dims: 0 } });
+    ready();
   }
+}
+
+function ready(): void {
   poolDirty = true;
   schedule();
   if (waiting.length) describe(waiting);
@@ -74,7 +94,7 @@ function run(): void {
   const q = current;
   if (!q || !stale) return;
   stale = false;
-  const result = index.search(q.query, { queryVector: q.vector, exclude });
+  const result = index.search(q.query, { queryVector: q.vector, partial: q.partial, exclude });
   post({ type: 'result', seq: q.seq, result });
 }
 

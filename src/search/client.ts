@@ -2,14 +2,15 @@
 // through the embed endpoint, and keeps the latest result in a small store.
 //
 // Text results come back on every keystroke. The visual half needs the
-// query embedded, which takes a round trip, so it starts once typing pauses
-// and the result is re-run when the vector lands. Vectors are cached per
-// text, and the endpoint's responses cache in the browser and CDN for good.
+// query embedded, which takes a round trip: each pill embeds on its own
+// (at once), the words being typed once typing pauses, and the result is
+// re-run as vectors land. Vectors are cached per text, and the endpoint's
+// responses cache in the browser and CDN for good.
 
 import { useEffect, useRef } from 'react';
 import { create } from 'zustand';
 import { config } from '../config.ts';
-import { type ClipInfo, embeddingText, type PoolItem, type SearchQuery, type SearchResult, searchText } from './engine.ts';
+import { type ClipInfo, embeddingText, type PoolItem, type SearchQuery, type SearchResult } from './engine.ts';
 import type { FromSearch, IndexInfo, ToSearch } from './protocol.ts';
 
 interface SearchState {
@@ -92,18 +93,65 @@ async function embed(text: string, model: string, signal: AbortSignal): Promise<
   }
 }
 
+// Once per page, as soon as the index says visual search is on: start the
+// embed function's model loading before anyone has typed.
+let warmed = false;
+function warm(): void {
+  if (warmed || !config.embedUrl) return;
+  warmed = true;
+  fetch(`${config.embedUrl}?warm=1`, { cache: 'no-store' }).catch(() => {});
+}
+
 // ---- hook -------------------------------------------------------------------------------
 
 const EMBED_DELAY = 300;
+
+const canEmbed = () => !!config.embedUrl && Date.now() >= downUntil;
+
+// What a query embeds: each pill on its own, so a committed pill keeps the
+// vector it had while typed and adding one costs no round trip, then the
+// words still being typed.
+function pieces(q: SearchQuery): { text: string; typed: boolean }[] {
+  const out = new Map<string, boolean>();
+  for (const p of q.pills ?? []) {
+    const t = p.neg ? '' : embeddingText(p.text);
+    if (t && !out.has(t)) out.set(t, false);
+  }
+  const t = embeddingText(q.text);
+  if (t && !out.has(t)) out.set(t, true);
+  return [...out].map(([text, typed]) => ({ text, typed }));
+}
+
+// The pieces' vectors as one: their mean, renormalised. undefined while
+// none has come; null when none can. `partial`: more are on their way.
+function combined(texts: string[]): { vector: Float32Array | null | undefined; partial: boolean } {
+  const got = texts.map((t) => vectors.get(t)).filter((v): v is Float32Array => !!v);
+  const waiting = canEmbed() && texts.some((t) => !vectors.has(t));
+  if (!got.length) return { vector: waiting ? undefined : null, partial: false };
+  if (got.length === 1) return { vector: got[0], partial: waiting };
+  const mean = new Float32Array(got[0].length);
+  for (const v of got) for (let k = 0; k < mean.length; k++) mean[k] += v[k];
+  let norm = 0;
+  for (const x of mean) norm += x * x;
+  norm = Math.sqrt(norm) || 1;
+  for (let k = 0; k < mean.length; k++) mean[k] /= norm;
+  return { vector: mean, partial: waiting };
+}
 
 // Keeps the worker's pool and query in step with the Feed. `exclude` is
 // compared by identity, so pass a memoised array.
 export function useFeedSearch(pool: PoolItem[], query: SearchQuery, exclude: string[] | null): void {
   const info = useSearch((s) => s.info);
   const sentExclude = useRef<string[] | null | undefined>(undefined);
-  const pending = useRef<{ text: string; abort: AbortController; timer: number } | null>(null);
+  // Embeddings on their way, by text.
+  const inflight = useRef(new Map<string, { abort: AbortController; timer: number; typed: boolean }>());
   const latest = useRef(query);
   latest.current = query;
+  const model = info?.model ?? null;
+
+  useEffect(() => {
+    if (model) warm();
+  }, [model]);
 
   useEffect(() => {
     send({ type: 'pool', items: pool });
@@ -111,40 +159,42 @@ export function useFeedSearch(pool: PoolItem[], query: SearchQuery, exclude: str
   }, [pool]);
 
   useEffect(() => {
-    const text = embeddingText(searchText(query));
-    const model = info?.model ?? null;
     const changed = sentExclude.current !== exclude;
     sentExclude.current = exclude;
-    const post = (vector: Float32Array | null | undefined, withExclude: boolean) =>
-      send({ type: 'query', seq: ++seq, query, vector, ...(withExclude ? { exclude } : {}) });
+    const want = model ? pieces(query) : [];
+    const post = (q: SearchQuery, withExclude: boolean) => {
+      const texts = model ? pieces(q).map((p) => p.text) : [];
+      const { vector, partial } = texts.length ? combined(texts) : { vector: null, partial: false };
+      send({ type: 'query', seq: ++seq, query: q, vector, ...(partial ? { partial } : {}), ...(withExclude ? { exclude } : {}) });
+    };
+    post(query, changed);
+    if (!model || !canEmbed()) return;
 
-    if (!text || !model) {
-      post(null, changed);
-      return;
-    }
-    if (vectors.has(text)) {
-      post(vectors.get(text), changed);
-      return;
-    }
-    post(Date.now() < downUntil || !config.embedUrl ? null : undefined, changed);
-    if (pending.current?.text === text) return;
-    if (pending.current) {
-      clearTimeout(pending.current.timer);
-      pending.current.abort.abort();
-    }
-    const abort = new AbortController();
-    const timer = window.setTimeout(() => {
-      embed(text, model, abort.signal).then(
-        (v) => {
-          vectors.set(text, v);
-          if (pending.current?.abort === abort) pending.current = null;
-          // The query may have moved on (a filter, more typing) meanwhile.
-          const now = latest.current;
-          if (embeddingText(searchText(now)) === text) send({ type: 'query', seq: ++seq, query: now, vector: v });
-        },
-        () => {},
+    // Typed words the query has moved past aren't worth waiting for.
+    for (const [text, f] of inflight.current)
+      if (f.typed && !want.some((p) => p.text === text)) {
+        clearTimeout(f.timer);
+        f.abort.abort();
+        inflight.current.delete(text);
+      }
+    for (const { text, typed } of want) {
+      if (vectors.has(text) || inflight.current.has(text)) continue;
+      const abort = new AbortController();
+      const timer = window.setTimeout(
+        () =>
+          embed(text, model, abort.signal).then(
+            (v) => {
+              vectors.set(text, v);
+              inflight.current.delete(text);
+              // The query may have moved on (a filter, more typing) meanwhile.
+              const now = latest.current;
+              if (pieces(now).some((p) => p.text === text)) post(now, false);
+            },
+            () => {},
+          ),
+        typed ? EMBED_DELAY : 0,
       );
-    }, EMBED_DELAY);
-    pending.current = { text, abort, timer };
-  }, [query, exclude, info]);
+      inflight.current.set(text, { abort, timer, typed });
+    }
+  }, [query, exclude, model]);
 }

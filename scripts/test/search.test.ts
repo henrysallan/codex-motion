@@ -68,7 +68,7 @@ test('parses operators between terms', () => {
     [
       ['nike', 'near'],
       ['adida', 'or'],
-      ['chrome', 'and'],
+      ['chrom', 'and'],
       ['metal', 'and'],
     ],
   );
@@ -174,6 +174,21 @@ test('or accepts either side, + requires both at any fuzziness', () => {
   assert.deepEqual(ids({ text: 'chrome blobs ', fuzziness: 1 }), ['a1', 'c1']);
   assert.deepEqual(ids({ text: 'chrome + blobs ', fuzziness: 1 }), []);
   assert.deepEqual(ids({ text: 'chrome or blobs + spins ', fuzziness: 1 }), ['a1']);
+});
+
+test('spellings, word forms and compounds meet', () => {
+  const { index } = library();
+  const ids = (text: string) => index.search(q({ text, fuzziness: 0 }), { queryVector: null }).ids.sort();
+  // The filler captions say "Grey"; American spellings fold into British.
+  assert.deepEqual(ids('gray '), ids('grey '));
+  assert.ok(ids('grey ').length > 0);
+  // "loops" in a caption, "looping" typed.
+  assert.deepEqual(ids('looping '), ids('loop '));
+  assert.deepEqual(ids('animating '), ids('animate '));
+  // Half a suffix typed still finds the stem.
+  assert.deepEqual(ids('pictogr'), ['b1']);
+  // "hardcuts" is the tag's two words, in order.
+  assert.deepEqual(ids('hardcuts '), ['a2']);
 });
 
 test('pills search like typed terms, with their operators', () => {

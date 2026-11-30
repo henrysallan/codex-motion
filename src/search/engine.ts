@@ -149,19 +149,86 @@ export function normalize(s: string): string {
   return s.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '');
 }
 
+// The tagger writes British English; queries come in both. American
+// spellings fold into British before stemming, on both sides.
+const SPELLING_ROOTS: [string, string][] = [
+  ['color', 'colour'],
+  ['gray', 'grey'],
+  ['flavor', 'flavour'],
+  ['honor', 'honour'],
+  ['behavior', 'behaviour'],
+  ['favorite', 'favourite'],
+  ['neighbor', 'neighbour'],
+  ['humor', 'humour'],
+  ['armor', 'armour'],
+  ['harbor', 'harbour'],
+  ['jewelry', 'jewellery'],
+  ['aluminum', 'aluminium'],
+];
+const SPELLING_WORDS: Record<string, string> = {
+  center: 'centre',
+  centers: 'centres',
+  centered: 'centred',
+  centering: 'centring',
+  theater: 'theatre',
+  theaters: 'theatres',
+  fiber: 'fibre',
+  fibers: 'fibres',
+  catalog: 'catalogue',
+  analog: 'analogue',
+  dialog: 'dialogue',
+};
+
+export function canon(w: string): string {
+  const whole = SPELLING_WORDS[w];
+  if (whole) return whole;
+  for (const [us, uk] of SPELLING_ROOTS) if (w.startsWith(us)) return uk + w.slice(us.length);
+  // stylize -> stylise, visualization -> visualisation, analyze -> analyse.
+  if (w.length > 5) return w.replace(/([^aeiou])iz(e|ed|es|er|ers|ing|ation|ations)$/, '$1is$2').replace(/yz(e|ed|es|ing)$/, 'ys$1');
+  return w;
+}
+
+const hasVowel = (s: string) => /[aeiouy]/.test(s);
+// "slamm" -> "slam", but "fall" and "press" stay.
+const undouble = (s: string) => (/([b-df-hj-np-tv-z])\1$/.test(s) && !/(ll|ss|zz|ff)$/.test(s) ? s.slice(0, -1) : s);
+
+// A light suffix stripper, the same at index and query time, so "animated",
+// "animation", "animate" and "animating" meet, as do "loop", "loops" and
+// "looping". Stems needn't be words.
 export function stem(w: string): string {
-  if (w.length > 4 && w.endsWith('ies')) return `${w.slice(0, -3)}y`;
-  if (w.length > 3 && w.endsWith('s') && !/(ss|us|is)$/.test(w)) return w.slice(0, -1);
+  if (w.length > 4 && w.endsWith('ies')) w = `${w.slice(0, -3)}y`;
+  else if (w.length > 3 && w.endsWith('s') && !/(ss|us|is)$/.test(w)) w = w.slice(0, -1);
+  if (w.length > 6 && w.endsWith('ation')) return w.slice(0, -3);
+  if (w.length > 5 && w.endsWith('ing')) {
+    const s = w.slice(0, -3);
+    if (s.length >= 3 && hasVowel(s)) return undouble(s);
+  }
+  if (w.length > 4 && w.endsWith('ed') && !w.endsWith('eed')) {
+    const s = w.slice(0, -2);
+    if (s.length >= 4 && hasVowel(s)) return undouble(s);
+  }
+  if (w.length >= 5 && w.endsWith('e') && !/(ee|ue|ie)$/.test(w)) return w.slice(0, -1);
   return w;
 }
 
 export function words(s: string): string[] {
   return normalize(s)
+    .replace(/\b([23])[\s-]d\b/g, '$1d')
     .split(/[^a-z0-9]+/)
     .filter((w) => w && !STOP.has(w));
 }
 
-export const tokens = (s: string) => words(s).map(stem);
+const tokenCache = new Map<string, string>();
+const token = (w: string) => {
+  let t = tokenCache.get(w);
+  if (t === undefined) {
+    t = stem(canon(w));
+    if (tokenCache.size < 200_000) tokenCache.set(w, t);
+  }
+  return t;
+};
+
+export const tokens = (s: string) => words(s).map(token);
 
 // Fields and their weights; b is BM25's length normalisation.
 const FIELDS = [
@@ -311,6 +378,9 @@ interface Doc {
   vrow: number;
   added: number;
   year: number;
+  // The page it came from, for spreading results: the bundle's page
+  // index, else a key of its own.
+  page: number;
   // Normalised words of every field, for phrase checks.
   hay: string;
 }
@@ -336,7 +406,7 @@ interface FacetColumn {
 
 export class SearchIndex {
   private readonly bundle: SearchBundle;
-  private readonly vectors: PackedVectors | null;
+  private vectors: PackedVectors | null;
   private readonly bundleRow = new Map<string, number>();
   private docs: Doc[] = [];
   private docIndex = new Map<string, number>();
@@ -366,6 +436,12 @@ export class SearchIndex {
 
   get hasVectors(): boolean {
     return !!this.vectors;
+  }
+
+  // Vectors that arrived after the text (they're the bigger download).
+  setVectors(vectors: PackedVectors): void {
+    this.vectors = vectors;
+    this.semCache = this.prfCache = this.simCache = null;
   }
 
   // From the bundle, else from the doc the app built (`extra`); null when
@@ -412,6 +488,7 @@ export class SearchIndex {
     const fieldTokens: string[][][] = [];
     const facetValues: string[][][] = FACET_KEYS.map(() => []);
     this.revs = new Map(pool.filter((p) => p.extra).map((p) => [p.id, p.extra!.rev]));
+    let pageKeys = 0;
     this.docs = pool.map((item) => {
       const row = this.bundleRow.get(item.id);
       // The bundle wins; the app's own doc covers what it doesn't.
@@ -457,6 +534,7 @@ export class SearchIndex {
         vrow: row ?? -1,
         added: d?.added || item.added,
         year: page?.year ?? 0,
+        page: !own && d && d.page >= 0 ? d.page : -1 - pageKeys++,
         hay: ` ${toks.map((t) => t.join(' ')).join(' | ')} `,
       };
     });
@@ -536,6 +614,8 @@ export class SearchIndex {
     const out = new Map<string, number>();
     if (this.postings.has(term)) out.set(term, 1);
     if (isLast || (fuzz >= 0.25 && term.length >= 3)) for (const t of this.prefixed(term, isLast && term.length < 3 ? 12 : 40)) out.set(t, isLast ? 0.85 : 0.7);
+    // Half a suffix typed ("animati"): the stem it's heading for ("animat").
+    if (isLast) for (let k = term.length - 1; k >= Math.max(4, term.length - 3); k--) if (this.postings.has(term.slice(0, k))) out.set(term.slice(0, k), 0.85);
     // Typos only for words the library doesn't know: "nike" is not a typo of "bike".
     if (fuzz >= 0.25 && term.length >= 4 && !this.postings.has(term)) {
       const max = fuzz >= 0.6 && term.length >= 7 ? 2 : 1;
@@ -546,6 +626,21 @@ export class SearchIndex {
       }
     }
     return out;
+  }
+
+  // An unknown word as two known ones, the split whose rarer half is most
+  // common; null if none.
+  private split(word: string): string[] | null {
+    if (word.length < 6 || this.postings.has(word)) return null;
+    let best: [string, string, number] | null = null;
+    for (let k = 3; k <= word.length - 3; k++) {
+      const a = this.postings.get(word.slice(0, k));
+      const b = this.postings.get(token(word.slice(k)));
+      if (!a || !b) continue;
+      const df = Math.min(a.docs.length, b.docs.length);
+      if (!best || df > best[2]) best = [word.slice(0, k), token(word.slice(k)), df];
+    }
+    return best ? [best[0], best[1]] : null;
   }
 
   private resolveFacet(fi: number, raw: string): number | null {
@@ -566,7 +661,8 @@ export class SearchIndex {
 
   // queryVector: the embedded text; undefined while it's on its way, null
   // when there is none to be had.
-  search(q: SearchQuery, opts: { queryVector?: Float32Array | null; exclude?: ReadonlySet<string> } = {}): SearchResult {
+  // partial: the vector covers only some of the text (the rest is on its way).
+  search(q: SearchQuery, opts: { queryVector?: Float32Array | null; partial?: boolean; exclude?: ReadonlySet<string> } = {}): SearchResult {
     const t0 = performance.now();
     const docs = this.docs;
     const n = docs.length;
@@ -633,6 +729,15 @@ export class SearchIndex {
     const typed = parsed.units.map((u) => ({ ...u }));
     if (typed.length && typed[0].op === 'near' && q.nextOp) typed[0].op = q.nextOp;
     units.push(...typed);
+    // "stopmotion" the library writes as "stop motion": a word it doesn't
+    // know that splits into two it does matches them as a phrase. Not the
+    // word still being typed.
+    const typingLast = typed.length > 0 && !/\s$/.test(q.text);
+    units.forEach((u, ui) => {
+      if (u.terms.length !== 1 || (typingLast && ui === units.length - 1)) return;
+      const split = this.split(u.terms[0]);
+      if (split) units[ui] = { ...u, terms: split, phrases: [...u.phrases, split] };
+    });
     for (const b of bans) {
       const need = new Set(b.terms);
       const has = new Uint8Array(n);
@@ -756,9 +861,10 @@ export class SearchIndex {
     const plain = embeddingText(searchText(q));
     if (this.vectors && textOn && plain) {
       if (opts.queryVector) {
-        semantic = 'on';
-        const key = plain;
-        // A text always embeds to the same vector, so the text is the key.
+        semantic = opts.partial ? 'pending' : 'on';
+        // The vector is a mix of the pieces that have arrived, so key on it.
+        const v = opts.queryVector;
+        const key = `${plain}|${v.length}|${v[0]}|${v[1]}|${v[v.length - 1]}`;
         if (this.semCache?.key === key) sem = this.semCache.z;
         else {
           sem = this.zScores(opts.queryVector);
@@ -845,7 +951,10 @@ export class SearchIndex {
     }
     const pos = this.pos;
     if (q.sort === 'newest') hits.sort((a, b) => docs[b].year - docs[a].year || docs[b].added - docs[a].added || pos[a] - pos[b]);
-    else if (q.sort === 'relevance' && (textOn || similarRows.length)) hits.sort((a, b) => score[b] - score[a] || pos[a] - pos[b]);
+    else if (q.sort === 'relevance' && (textOn || similarRows.length)) {
+      hits.sort((a, b) => score[b] - score[a] || pos[a] - pos[b]);
+      spread(hits, score, docs);
+    }
     else hits.sort((a, b) => pos[a] - pos[b]);
 
     return {
@@ -959,6 +1068,23 @@ export class SearchIndex {
       .slice(0, limit)
       .map(({ rank: _rank, ...s }) => s);
   }
+}
+
+// One project page can hold hundreds of near-identical clips. Each clip
+// after a page's first gives up SPREAD of its score per sibling ranked above
+// it, so other projects get a look in; a strong page still leads.
+const SPREAD = 0.3;
+function spread(hits: number[], score: Float32Array, docs: Doc[]): void {
+  const seen = new Map<number, number>();
+  const eff = new Float32Array(hits.length);
+  hits.forEach((i, k) => {
+    const r = seen.get(docs[i].page) ?? 0;
+    seen.set(docs[i].page, r + 1);
+    eff[k] = score[i] - SPREAD * r;
+  });
+  const order = hits.map((_, k) => k).sort((a, b) => eff[b] - eff[a] || a - b);
+  const sorted = order.map((k) => hits[k]);
+  hits.splice(0, hits.length, ...sorted);
 }
 
 function sortValues(key: FacetKey, entries: [string, number][]): [string, number][] {

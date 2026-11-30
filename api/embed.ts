@@ -1,3 +1,6 @@
+// GET /api/embed?warm=1: loads the model and answers 204, so the first real
+// query from a Feed that just opened doesn't wait for a cold start.
+//
 // GET /api/embed?q=<text>: the text's SigLIP 2 embedding, in the space the
 // library's image vectors live in (scripts/embed.ts), as 768 little-endian
 // float32s. The search worker scores clips against it.
@@ -44,7 +47,16 @@ async function embed(text: string): Promise<Float32Array> {
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-Embed-Model' };
 
 export async function GET(request: Request): Promise<Response> {
-  const q = (new URL(request.url).searchParams.get('q') ?? '').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, MAX_CHARS);
+  const params = new URL(request.url).searchParams;
+  if (params.has('warm')) {
+    try {
+      await load();
+      return new Response(null, { status: 204, headers: { ...CORS, 'X-Embed-Model': MODEL, 'Cache-Control': 'no-store' } });
+    } catch {
+      return new Response('model failed to load', { status: 503, headers: { ...CORS, 'Cache-Control': 'no-store' } });
+    }
+  }
+  const q = (params.get('q') ?? '').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, MAX_CHARS);
   if (!q) return new Response('missing q', { status: 400, headers: CORS });
   try {
     const v = await embed(q);
