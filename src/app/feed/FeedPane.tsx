@@ -20,7 +20,7 @@ import type { AssetRecord } from '../../data/model.ts';
 import type { OverlayRect, ViewItem } from '../../engine/protocol.ts';
 import { describeClips, useFeedSearch, useSearch } from '../../search/client.ts';
 import { uploadDoc } from '../../search/docs.ts';
-import type { PoolItem } from '../../search/engine.ts';
+import { cleared, hasText, type PoolItem } from '../../search/engine.ts';
 import { Button, IconButton } from '../../ui/controls.tsx';
 import { Menu, Popover, useMenu } from '../../ui/popover.tsx';
 import { engine } from '../engine.ts';
@@ -359,12 +359,12 @@ export function FeedPane() {
           <SearchX size={18} />
           <p>No clips match{query.fuzziness < 1 ? ` at “${fuzzStop(query.fuzziness).label}”` : ''}.</p>
           <div className="row">
-            {query.fuzziness < 1 && (query.text.trim() || query.similar.length > 0) && (
+            {query.fuzziness < 1 && (hasText(query) || query.similar.length > 0) && (
               <Button size="sm" onClick={() => setFeedQuery({ fuzziness: Math.min(1, query.fuzziness + 0.25) })}>
                 Loosen
               </Button>
             )}
-            <Button size="sm" variant="ghost" onClick={() => setFeedQuery({ text: '', filters: {}, similar: [] })}>
+            <Button size="sm" variant="ghost" onClick={() => setFeedQuery(cleared())}>
               Clear search
             </Button>
           </div>

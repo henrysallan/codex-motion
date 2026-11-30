@@ -53,12 +53,27 @@ const q = (patch: Partial<SearchQuery>): SearchQuery => ({ ...emptyQuery(), ...p
 test('parses facets, phrases and negations out of the text', () => {
   const p = parseText('client:nike "kinetic type" -loop studio:"Studio Dumbar" chrome');
   assert.deepEqual(p.facets, [
-    { facet: 'client', raw: 'nike' },
-    { facet: 'studio', raw: 'Studio Dumbar' },
+    { facet: 'client', raw: 'nike', neg: false },
+    { facet: 'studio', raw: 'Studio Dumbar', neg: false },
   ]);
   assert.deepEqual(p.phrases, [['kinetic', 'type']]);
-  assert.deepEqual(p.negs, ['loop']);
+  assert.deepEqual(p.negs, [{ terms: ['loop'], phrases: [] }]);
   assert.equal(p.plain, 'kinetic type chrome');
+});
+
+test('parses operators between terms', () => {
+  const p = parseText('nike OR adidas + chrome +metal -studio:koto');
+  assert.deepEqual(
+    p.units.map((u) => [u.terms.join(' '), u.op]),
+    [
+      ['nike', 'near'],
+      ['adida', 'or'],
+      ['chrome', 'and'],
+      ['metal', 'and'],
+    ],
+  );
+  assert.deepEqual(p.facets, [{ facet: 'studio', raw: 'koto', neg: true }]);
+  assert.equal(p.plain, 'nike adidas chrome metal');
 });
 
 test('an empty query returns the pool in shuffle order, and a reshuffle reorders', () => {
@@ -112,7 +127,7 @@ test('field syntax in the text filters', () => {
   const { index } = library();
   const r = index.search(q({ text: 'client:nike' }));
   assert.deepEqual(r.ids.sort(), ['a1', 'a2']);
-  assert.deepEqual(r.parsed, [{ facet: 'client', value: 'Nike' }]);
+  assert.deepEqual(r.parsed, [{ facet: 'client', raw: 'nike', value: 'Nike', neg: false }]);
 });
 
 test('colour and format facets come from tags and size', () => {
@@ -147,6 +162,49 @@ test('exclusions and negations drop clips', () => {
   const { index } = library();
   assert.ok(!index.search(q({}), { exclude: new Set(['a1']) }).ids.includes('a1'));
   assert.deepEqual(index.search(q({ text: 'shape -loop ', fuzziness: 0 }), { queryVector: null }).ids, ['b1']);
+});
+
+test('or accepts either side, + requires both at any fuzziness', () => {
+  const { index } = library();
+  const ids = (patch: Partial<SearchQuery>) => index.search(q(patch), { queryVector: null }).ids.sort();
+  // Side by side at Exact: both words. With or: either.
+  assert.deepEqual(ids({ text: 'swoosh map ', fuzziness: 0 }), []);
+  assert.deepEqual(ids({ text: 'swoosh or map ', fuzziness: 0 }), ['a1', 'b2']);
+  // Loose, side by side: one of two is enough; + requires both.
+  assert.deepEqual(ids({ text: 'chrome blobs ', fuzziness: 1 }), ['a1', 'c1']);
+  assert.deepEqual(ids({ text: 'chrome + blobs ', fuzziness: 1 }), []);
+  assert.deepEqual(ids({ text: 'chrome or blobs + spins ', fuzziness: 1 }), ['a1']);
+});
+
+test('pills search like typed terms, with their operators', () => {
+  const { index } = library();
+  const ids = (patch: Partial<SearchQuery>) => index.search(q(patch), { queryVector: null }).ids.sort();
+  assert.deepEqual(ids({ pills: [{ text: 'swoosh', op: 'near' }, { text: 'map', op: 'or' }], fuzziness: 0 }), ['a1', 'b2']);
+  // A pending operator applies to what's being typed.
+  assert.deepEqual(ids({ pills: [{ text: 'swoosh', op: 'near' }], nextOp: 'or', text: 'map', fuzziness: 0 }), ['a1', 'b2']);
+  // A pill of several words matches them together.
+  assert.deepEqual(ids({ pills: [{ text: 'kinetic type', op: 'near' }], fuzziness: 0 }), ['a2']);
+  assert.deepEqual(ids({ pills: [{ text: 'loop', op: 'near', neg: true }], text: 'shape ', fuzziness: 0 }), ['b1']);
+});
+
+test('exclusions work on their own and on facets', () => {
+  const { index } = library();
+  const n = index.search(q({})).ids.length;
+  // -loop alone drops the loop clip and keeps the rest.
+  const r = index.search(q({ text: '-loop ' }), { queryVector: null });
+  assert.equal(r.ids.length, n - 1);
+  assert.ok(!r.ids.includes('b2'));
+  // -studio:koto leaves Koto out instead of filtering to it.
+  const notKoto = index.search(q({ text: '-studio:koto' }));
+  assert.ok(!notKoto.ids.includes('a1') && !notKoto.ids.includes('a2'));
+  assert.equal(notKoto.ids.length, n - 2);
+  assert.deepEqual(notKoto.parsed, [{ facet: 'studio', raw: 'koto', value: 'Koto', neg: true }]);
+  assert.equal(index.search(q({ notFilters: { studio: ['Koto'] } })).ids.length, n - 2);
+  // A negated phrase drops only clips with the words in order.
+  const kept = index.search(q({ text: 'type -"hard cuts" ', fuzziness: 0 }), { queryVector: null }).ids;
+  assert.ok(!kept.includes('a2'));
+  const both = index.search(q({ text: 'bold -"cuts hard" ', fuzziness: 0 }), { queryVector: null }).ids;
+  assert.ok(both.includes('a2'), 'words present out of order are not the phrase');
 });
 
 test('suggestions offer facet values for what is typed, counted within the filters', () => {

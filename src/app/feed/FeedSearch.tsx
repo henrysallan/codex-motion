@@ -1,14 +1,17 @@
-// The Feed's search: a bar of filter chips and free text with suggestions as
-// you type, and a panel that opens below it with the fuzziness slider, sort
-// and every facet with its counts.
+// The Feed's search: a bar of chips and free text with suggestions as you
+// type, and a panel that opens below it with the fuzziness slider, sort and
+// every facet with its counts.
 //
-// Typed text matches words; `studio:koto` or picking a suggestion turns into
-// a chip (a hard filter). Fuzziness decides how loosely words match and how
-// far results reach on looks alone.
+// Typed text searches as it's typed; Enter turns it into a term chip and
+// clears the field for the next. `+` (or `and`) between terms requires both,
+// `or` accepts either; typed on its own and entered, it waits for the next
+// term. `-word` excludes. `studio:koto` or picking a suggestion turns into a
+// facet chip (a hard filter); `-studio:koto` excludes that value. Fuzziness
+// decides how loosely words match and how far results reach on looks alone.
 
 import { Loader2, Search, SlidersHorizontal, Sparkles, X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { SearchQuery, SearchResult, SortMode, Suggestion } from '../../search/engine.ts';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { cleared, hasText, opOf, type SearchQuery, type SearchResult, type SortMode, type Suggestion, type TermOp, type TextPill } from '../../search/engine.ts';
 import { COLORS, FACETS, type FacetKey, facetByAlias, facetDef, valueLabel } from '../../search/taxonomy.ts';
 import { Segmented } from '../../ui/controls.tsx';
 import { isTyping } from '../keys.ts';
@@ -16,35 +19,105 @@ import { setFeedQuery, updatePrefs, useStore } from '../store.ts';
 import '../../styles/search.css';
 
 const FUZZ_STOPS = [
-  { at: 0, label: 'Exact', hint: 'Every word, as typed' },
-  { at: 0.25, label: 'Close', hint: 'Every word, allowing typos and word starts' },
-  { at: 0.5, label: 'Related', hint: 'Most words, plus clips that look strongly alike' },
-  { at: 0.75, label: 'Loose', hint: 'Some words, plus clips that look alike' },
+  { at: 0, label: 'Exact', hint: 'Every term, as typed' },
+  { at: 0.25, label: 'Close', hint: 'Every term, allowing typos and word starts' },
+  { at: 0.5, label: 'Related', hint: 'Most terms, plus clips that look strongly alike' },
+  { at: 0.75, label: 'Loose', hint: 'Some terms, plus clips that look alike' },
   { at: 1, label: 'Wide', hint: 'Anything with a resemblance' },
 ];
 
 export const fuzzStop = (f: number) => FUZZ_STOPS.reduce((best, s) => (Math.abs(s.at - f) < Math.abs(best.at - f) ? s : best));
 
-export const isSearching = (q: SearchQuery) => !!q.text.trim() || q.similar.length > 0 || Object.values(q.filters).some((v) => v?.length);
+const count = (f: SearchQuery['filters'] | undefined) => Object.values(f ?? {}).reduce((n, v) => n + (v?.length ?? 0), 0);
 
-const filterCount = (q: SearchQuery) => Object.values(q.filters).reduce((n, v) => n + (v?.length ?? 0), 0);
+export const isSearching = (q: SearchQuery) => hasText(q) || (q.pills ?? []).length > 0 || q.similar.length > 0 || count(q.filters) + count(q.notFilters) > 0;
+
+const filterCount = (q: SearchQuery) => count(q.filters) + count(q.notFilters);
+
+type FilterSet = SearchQuery['filters'];
+
+function toggled(set: FilterSet | undefined, facet: FacetKey, value: string, on: boolean): FilterSet {
+  const cur = set?.[facet] ?? [];
+  const next = on ? [...new Set([...cur, value])] : cur.filter((v) => v !== value);
+  const out = { ...set, [facet]: next };
+  if (!next.length) delete out[facet];
+  return out;
+}
 
 function withFilter(q: SearchQuery, facet: FacetKey, value: string, on: boolean): Partial<SearchQuery> {
-  const cur = q.filters[facet] ?? [];
-  const next = on ? [...new Set([...cur, value])] : cur.filter((v) => v !== value);
-  const filters = { ...q.filters, [facet]: next };
-  if (!next.length) delete filters[facet];
-  return { filters };
+  return { filters: toggled(q.filters, facet, value, on) };
+}
+
+const TOKEN = /(-?)(?:([a-z]+):)?(?:"([^"]*)"?|(\S+))/gi;
+
+// The typed text as chips: the words between operators become one term;
+// `-word` an excluding term; `field:value` a facet chip, as the engine
+// resolved it (`result` must answer this text); an operator with nothing
+// after it waits for the next term.
+function commitText(q: SearchQuery, result: SearchResult | null): Partial<SearchQuery> {
+  const pills: TextPill[] = [...(q.pills ?? [])];
+  let filters = q.filters;
+  let notFilters = q.notFilters ?? {};
+  let op: TermOp | null = q.nextOp;
+  let words: string[] = [];
+  const facets = result?.text === q.text ? [...result.parsed] : [];
+  const flush = () => {
+    if (!words.length) return;
+    pills.push({ text: words.join(' '), op: op ?? 'near' });
+    words = [];
+    op = null;
+  };
+  for (const m of q.text.matchAll(TOKEN)) {
+    const [, neg, field, quoted] = m;
+    let bare = m[4];
+    if (!neg && !field && bare !== undefined) {
+      const o = opOf(bare);
+      if (o) {
+        flush();
+        op = o;
+        continue;
+      }
+      if (bare.length > 1 && bare.startsWith('+')) {
+        flush();
+        op = 'and';
+        bare = bare.slice(1);
+      }
+    }
+    const value = quoted ?? bare ?? '';
+    const word = quoted !== undefined ? `"${quoted}"` : value;
+    if (field && facetByAlias(field) && value) {
+      const hit = facets.shift();
+      if (hit?.value) {
+        if (hit.neg) notFilters = toggled(notFilters, hit.facet, hit.value, true);
+        else filters = toggled(filters, hit.facet, hit.value, true);
+        continue;
+      }
+    }
+    const text = field && !facetByAlias(field) ? `${field}:${word}` : word;
+    if (!text.trim()) continue;
+    if (neg) {
+      flush();
+      pills.push({ text, op: 'near', neg: true });
+    } else words.push(text);
+  }
+  flush();
+  return { pills, filters, notFilters, nextOp: op === 'and' || op === 'or' ? op : null, text: '' };
 }
 
 // `alias:value` tokens the engine resolved, moved out of the text into chips.
 function promoteParsed(q: SearchQuery, result: SearchResult | null): Partial<SearchQuery> | null {
-  if (!result?.parsed.length) return null;
+  if (result?.text !== q.text || !result.parsed.length || result.parsed.some((p) => !p.value)) return null;
   let filters = q.filters;
-  for (const { facet, value } of result.parsed) filters = withFilter({ ...q, filters }, facet, value, true).filters!;
+  let notFilters = q.notFilters ?? {};
+  for (const { facet, value, neg } of result.parsed) {
+    if (neg) notFilters = toggled(notFilters, facet, value!, true);
+    else filters = toggled(filters, facet, value!, true);
+  }
   const text = q.text.replace(/(^|\s)-?([a-z]+):("[^"]*"?|\S+)/gi, (m, lead: string, alias: string) => (facetByAlias(alias) ? lead : m)).replace(/\s+/g, ' ').trimStart();
-  return { filters, text };
+  return { filters, notFilters, text };
 }
+
+const OP_LABEL: Record<TermOp, string> = { near: '', and: 'and', or: 'or' };
 
 function Swatch({ value }: { value: string }) {
   const c = COLORS.find((x) => x.value === value);
@@ -60,12 +133,27 @@ export function SearchBar({ result, count, names }: { result: SearchResult | nul
   const [focused, setFocused] = useState(false);
   const [highlight, setHighlight] = useState(-1);
   const [dismissed, setDismissed] = useState(false);
+  // Enter came before the engine had read this text's `field:value` tokens.
+  const [committing, setCommitting] = useState(false);
 
+  const pills = query.pills ?? [];
   const suggestions = focused && !dismissed && query.text.trim() ? (result?.suggestions ?? []) : [];
-  const chips = useMemo(() => FACETS.flatMap((def) => (query.filters[def.key] ?? []).map((value) => ({ facet: def.key, value }))), [query.filters]);
+  const chips = useMemo(
+    () => [
+      ...FACETS.flatMap((def) => (query.filters[def.key] ?? []).map((value) => ({ facet: def.key, value, neg: false }))),
+      ...FACETS.flatMap((def) => (query.notFilters?.[def.key] ?? []).map((value) => ({ facet: def.key, value, neg: true }))),
+    ],
+    [query.filters, query.notFilters],
+  );
   const active = isSearching(query);
 
   useEffect(() => setHighlight(-1), [query.text]);
+
+  useEffect(() => {
+    if (!committing || result?.text !== query.text) return;
+    setCommitting(false);
+    setFeedQuery(commitText(query, result));
+  }, [committing, result, query]);
 
   // "/" jumps to the search from anywhere outside a text field.
   useEffect(() => {
@@ -86,6 +174,28 @@ export function SearchBar({ result, count, names }: { result: SearchResult | nul
     setHighlight(-1);
   };
 
+  const commit = () => {
+    if (!query.text.trim()) return;
+    // Facet tokens need the engine's reading of this exact text.
+    if (/(^|\s)-?[a-z]+:\S/i.test(query.text) && result?.text !== query.text) setCommitting(true);
+    else setFeedQuery(commitText(query, result));
+  };
+
+  const removePill = (i: number) => setFeedQuery({ pills: pills.filter((_, j) => j !== i) });
+
+  // Back into the field, to edit.
+  const editPill = (i: number) => {
+    if (query.text.trim()) return;
+    const p = pills[i];
+    setFeedQuery({ pills: pills.filter((_, j) => j !== i), text: `${p.neg ? '-' : ''}${p.text}`, nextOp: i > 0 && p.op !== 'near' ? p.op : query.nextOp });
+    input.current?.focus();
+  };
+
+  const cycleOp = (i: number) => {
+    const next: TermOp = pills[i].op === 'and' ? 'or' : 'and';
+    setFeedQuery({ pills: pills.map((p, j) => (j === i ? { ...p, op: next } : p)) });
+  };
+
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'ArrowDown' && suggestions.length) {
       e.preventDefault();
@@ -98,19 +208,21 @@ export function SearchBar({ result, count, names }: { result: SearchResult | nul
       e.preventDefault();
       apply(suggestions[highlight]);
     } else if (e.key === 'Enter') {
-      const promoted = promoteParsed(query, result);
-      if (promoted) setFeedQuery(promoted);
+      e.preventDefault();
+      commit();
       setDismissed(true);
     } else if (e.key === 'Escape') {
       if (suggestions.length) setDismissed(true);
       else if (query.text) setFeedQuery({ text: '' });
       else input.current?.blur();
     } else if (e.key === 'Backspace' && !query.text && input.current?.selectionStart === 0) {
-      if (query.similar.length) setFeedQuery({ similar: [] });
+      // The rightmost chip goes first.
+      if (query.nextOp) setFeedQuery({ nextOp: null });
+      else if (pills.length) removePill(pills.length - 1);
       else if (chips.length) {
         const last = chips[chips.length - 1];
-        setFeedQuery(withFilter(query, last.facet, last.value, false));
-      }
+        setFeedQuery(last.neg ? { notFilters: toggled(query.notFilters, last.facet, last.value, false) } : withFilter(query, last.facet, last.value, false));
+      } else if (query.similar.length) setFeedQuery({ similar: [] });
     } else if (e.key === ' ' && result?.parsed.length) {
       // A finished `client:nike` becomes a chip.
       const promoted = promoteParsed(query, result);
@@ -122,6 +234,7 @@ export function SearchBar({ result, count, names }: { result: SearchResult | nul
   };
 
   const nFilters = filterCount(query);
+  const hasChips = chips.length > 0 || pills.length > 0 || query.similar.length > 0;
   return (
     <div className={`fs ${focused ? 'focused' : ''}`}>
       <div className="fs-bar" onPointerDown={(e) => e.target === e.currentTarget && (e.preventDefault(), input.current?.focus())}>
@@ -138,26 +251,54 @@ export function SearchBar({ result, count, names }: { result: SearchResult | nul
             </button>
           </span>
         )}
-        {chips.map(({ facet, value }) => (
-          <span key={`${facet}:${value}`} className="fs-chip">
+        {chips.map(({ facet, value, neg }) => (
+          <span key={`${neg ? '-' : ''}${facet}:${value}`} className={`fs-chip ${neg ? 'neg' : ''}`}>
             {facet === 'color' && <Swatch value={value} />}
-            <span className="k">{facetDef(facet).label}</span>
+            <span className="k">{neg ? `Not ${facetDef(facet).label.toLowerCase()}` : facetDef(facet).label}</span>
             <span className="v">{valueLabel(facet, value)}</span>
-            <button type="button" aria-label={`Remove ${valueLabel(facet, value)}`} onClick={() => setFeedQuery(withFilter(query, facet, value, false))}>
+            <button
+              type="button"
+              aria-label={`Remove ${valueLabel(facet, value)}`}
+              onClick={() => setFeedQuery(neg ? { notFilters: toggled(query.notFilters, facet, value, false) } : withFilter(query, facet, value, false))}
+            >
               <X size={11} strokeWidth={2.5} />
             </button>
           </span>
         ))}
+        {pills.map((p, i) => (
+          <Fragment key={`${i}:${p.text}`}>
+            {i > 0 && !p.neg && p.op !== 'near' && (
+              <button type="button" className="fs-op" title={p.op === 'and' ? 'Both required. Click for either' : 'Either one. Click to require both'} onClick={() => cycleOp(i)}>
+                {OP_LABEL[p.op]}
+              </button>
+            )}
+            <span className={`fs-chip term ${p.neg ? 'neg' : ''}`}>
+              {p.neg && <span className="k">Not</span>}
+              <span className="v" title="Click to edit" onClick={() => editPill(i)}>
+                {p.text}
+              </span>
+              <button type="button" aria-label={`Remove ${p.text}`} onClick={() => removePill(i)}>
+                <X size={11} strokeWidth={2.5} />
+              </button>
+            </span>
+          </Fragment>
+        ))}
+        {query.nextOp && (
+          <button type="button" className="fs-op pending" title="Waiting for the next term. Click to remove" onClick={() => setFeedQuery({ nextOp: null })}>
+            {OP_LABEL[query.nextOp]}
+          </button>
+        )}
         <input
           ref={input}
           value={query.text}
-          placeholder={chips.length || query.similar.length ? 'Refine…' : 'Search clips, studios, clients, techniques…'}
+          placeholder={query.nextOp ? 'Next term…' : hasChips ? 'Refine…' : 'Search clips, studios, clients, techniques…'}
           spellCheck={false}
           aria-label="Search the Feed"
           aria-autocomplete="list"
           aria-expanded={suggestions.length > 0}
           onChange={(e) => {
             setDismissed(false);
+            setCommitting(false);
             setFeedQuery({ text: e.target.value });
           }}
           onKeyDown={onKeyDown}
@@ -169,7 +310,7 @@ export function SearchBar({ result, count, names }: { result: SearchResult | nul
           {count.toLocaleString()}
         </span>
         {active && (
-          <button type="button" className="fs-clear" aria-label="Clear search" title="Clear search" onClick={() => setFeedQuery({ text: '', filters: {}, similar: [] })}>
+          <button type="button" className="fs-clear" aria-label="Clear search" title="Clear search" onClick={() => setFeedQuery(cleared())}>
             <X size={13} strokeWidth={2.4} />
           </button>
         )}
@@ -217,7 +358,7 @@ const SHOWN = 10;
 export function SearchPanel({ result }: { result: SearchResult | null }) {
   const query = useStore((s) => s.feedQuery);
   const [expanded, setExpanded] = useState<Partial<Record<FacetKey, boolean>>>({});
-  const ranked = !!query.text.trim() || query.similar.length > 0;
+  const ranked = hasText(query) || query.similar.length > 0;
   const stop = fuzzStop(query.fuzziness);
   const looks = result ? result.ids.length - result.textMatches : 0;
 
@@ -250,11 +391,14 @@ export function SearchPanel({ result }: { result: SearchResult | null }) {
           onChange={(sort) => setFeedQuery({ sort })}
         />
       </div>
+      <p className="fs-syntax">
+        <kbd>Enter</kbd> adds a term · <kbd>+</kbd> needs both · <kbd>or</kbd> either · <kbd>-word</kbd> leaves out · <kbd>studio:koto</kbd> filters
+      </p>
       {ranked && result && (
         <div className="fs-summary">
           {result.textMatches > 0 && <span>{result.textMatches.toLocaleString()} match the words</span>}
           {looks > 0 && <span>{looks.toLocaleString()} look related</span>}
-          {result.semantic === 'off' && query.text.trim() && <span className="muted">visual matching unavailable</span>}
+          {result.semantic === 'off' && hasText(query) && <span className="muted">visual matching unavailable</span>}
         </div>
       )}
       <div className="fs-facets">

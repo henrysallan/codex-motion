@@ -110,6 +110,48 @@
   color: inherit;
 }
 
+.fs-chip.term .v {
+  cursor: pointer;
+}
+
+.fs-chip.neg {
+  background: var(--red-soft);
+}
+
+.fs-chip.neg .k,
+.fs-chip.neg .v {
+  color: var(--red);
+}
+
+.fs-chip.neg .v {
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+
+.fs-chip.neg button {
+  color: var(--red);
+}
+
+/* "and" / "or" between term chips; click to switch. */
+.fs-op {
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  color: var(--accent);
+  font-size: 9.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.fs-op:hover {
+  background: var(--accent-soft);
+}
+
+.fs-op.pending {
+  border: 1px dashed var(--accent);
+}
+
 .fs-pending {
   flex: none;
   color: var(--text-3);
@@ -306,6 +348,20 @@
   margin-top: 8px;
   color: var(--text-2);
   font-size: 10.5px;
+}
+
+.fs-syntax {
+  margin: 8px 0 0;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.fs-syntax kbd {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--surface-3);
+  color: var(--text-2);
+  font: inherit;
 }
 
 .fs-summary .muted {

@@ -2,14 +2,22 @@
 // pool of clips, all in memory. Runs in a worker (search.worker.ts) and in
 // tests; it has no DOM or fetch.
 //
-// A query is free text plus facet filters, "similar to" seeds and a
-// fuzziness from 0 (exact) to 1 (loose):
+// A query is text pills (committed terms), the free text still being typed,
+// facet filters, "similar to" seeds and a fuzziness from 0 (exact) to 1
+// (loose):
 //
-// - Facets are hard constraints: OR within a facet, AND across facets.
+// - Facets are hard constraints: OR within a facet, AND across facets. A
+//   facet can also exclude (`-studio:koto`, notFilters).
 // - Text is BM25F over weighted fields (title, studio/client, tags, project
 //   type and sector, caption, description). Each query word also matches its
-//   prefixes and, as fuzziness rises, its typos. Exact mode needs every word;
-//   looser modes need fewer.
+//   prefixes and, as fuzziness rises, its typos.
+// - Terms (each pill, each free word or quoted phrase) join three ways:
+//   side by side, fuzziness decides how many must match (Exact: all);
+//   `or` joins its neighbours into one clause that any of them satisfies;
+//   `+` (or `and`) makes the clauses on both sides required at any
+//   fuzziness. `or` binds tighter: `nike or adidas + chrome` is
+//   (nike or adidas) and chrome. `-word`, `-"a phrase"` and negated pills
+//   drop the clips that match them.
 // - Visual similarity scores each clip's SigLIP image vector against the
 //   query's text vector (embedded elsewhere, same model), and against the
 //   centroid of the best text matches ("more like these"). Scores are
@@ -26,16 +34,44 @@ const NF = FACET_KEYS.length;
 
 export type SortMode = 'relevance' | 'shuffle' | 'newest';
 
-export interface SearchQuery {
+// How a term joins the one before it: 'near' leaves it to fuzziness, 'and'
+// requires both sides, 'or' accepts either.
+export type TermOp = 'near' | 'and' | 'or';
+
+// A committed term: one or more words (or a quoted phrase) that match as a
+// unit. `neg` excludes what it matches instead.
+export interface TextPill {
   text: string;
+  op: TermOp;
+  neg?: boolean;
+}
+
+export interface SearchQuery {
+  // What's still being typed; it searches as it's typed, after the pills.
+  text: string;
+  pills: TextPill[];
+  // An operator typed on its own, waiting for the next term.
+  nextOp: 'and' | 'or' | null;
   filters: Partial<Record<FacetKey, string[]>>;
+  // Values whose clips are left out.
+  notFilters: Partial<Record<FacetKey, string[]>>;
   // Asset ids: rank by looking like these.
   similar: string[];
   fuzziness: number;
   sort: SortMode;
 }
 
-export const emptyQuery = (): SearchQuery => ({ text: '', filters: {}, similar: [], fuzziness: 0.5, sort: 'relevance' });
+export const emptyQuery = (): SearchQuery => ({ text: '', pills: [], nextOp: null, filters: {}, notFilters: {}, similar: [], fuzziness: 0.5, sort: 'relevance' });
+
+// A patch that clears the search but keeps fuzziness and sort.
+export const cleared = (): Partial<SearchQuery> => ({ text: '', pills: [], nextOp: null, filters: {}, notFilters: {}, similar: [] });
+
+// Does the query have words to rank by (pills or typed text)?
+export const hasText = (q: Pick<SearchQuery, 'text' | 'pills'>) => !!q.text.trim() || (q.pills ?? []).some((p) => !p.neg);
+
+// The query's positive words, pills then typed text, as one string.
+export const searchText = (q: Pick<SearchQuery, 'text' | 'pills'>) =>
+  [...(q.pills ?? []).filter((p) => !p.neg).map((p) => p.text), q.text].join(' ');
 
 // A clip in the Feed, in its shuffled order. Clips missing from the bundle
 // (a stale index) are searchable by name and format, and by `extra` when
@@ -95,8 +131,11 @@ export interface SearchResult {
   facets: Partial<Record<FacetKey, [string, number][]>>;
   suggestions: Suggestion[];
   semantic: SemanticState;
-  // Facet values the text resolved to (`client:nike`).
-  parsed: { facet: FacetKey; value: string }[];
+  // The `field:value` tokens in the typed text, in order, and the facet
+  // value each resolved to (null: none). `neg` for `-field:value`.
+  parsed: { facet: FacetKey; raw: string; value: string | null; neg: boolean }[];
+  // The typed text this result answers, so the bar can tell a stale one.
+  text: string;
   ms: number;
 }
 
@@ -152,40 +191,78 @@ function editDistance(a: string, b: string, max: number): number {
   return prev[b.length];
 }
 
+// Words that join terms rather than search for anything.
+const OPS: Record<string, 'and' | 'or'> = { '+': 'and', '&': 'and', '&&': 'and', and: 'and', or: 'or', '|': 'or', '||': 'or' };
+export const opOf = (word: string): 'and' | 'or' | undefined => OPS[word.toLowerCase()];
+
+// Words (and phrases, which must also appear in order) that match as one
+// term, joined to the term before by `op`.
+export interface Unit {
+  terms: string[];
+  phrases: string[][];
+  op: TermOp;
+}
+
+// Words that exclude the clips containing all of them (and the phrases).
+export interface Ban {
+  terms: string[];
+  phrases: string[][];
+}
+
 interface ParsedText {
   terms: string[];
   phrases: string[][];
-  negs: string[];
-  facets: { facet: FacetKey; raw: string }[];
+  // One per word or quoted phrase.
+  units: Unit[];
+  negs: Ban[];
+  facets: { facet: FacetKey; raw: string; neg: boolean }[];
   // The free text for embedding: no syntax, no negations.
   plain: string;
 }
 
-// "kinetic type" -studio:koto client:nike chrome
+// "kinetic type" -studio:koto client:nike chrome or +metal
 export function parseText(text: string): ParsedText {
-  const out: ParsedText = { terms: [], phrases: [], negs: [], facets: [], plain: '' };
+  const out: ParsedText = { terms: [], phrases: [], units: [], negs: [], facets: [], plain: '' };
   const plain: string[] = [];
   const re = /(-?)(?:([a-z]+):)?(?:"([^"]*)"?|(\S+))/gi;
+  let op: TermOp = 'near';
   for (const m of text.matchAll(re)) {
-    const [, neg, field, quoted, bare] = m;
+    const [, neg, field] = m;
+    const quoted = m[3];
+    let bare = m[4];
+    if (!neg && !field && bare !== undefined) {
+      const o = opOf(bare);
+      if (o) {
+        op = o;
+        continue;
+      }
+      // "+metal": required.
+      if (bare.length > 1 && bare.startsWith('+')) {
+        op = 'and';
+        bare = bare.slice(1);
+      }
+    }
     const value = quoted ?? bare ?? '';
     const def = field ? facetByAlias(field) : undefined;
     if (def && value) {
-      out.facets.push({ facet: def.key, raw: value });
+      out.facets.push({ facet: def.key, raw: value, neg: !!neg });
       continue;
     }
     const raw = field && !def ? `${field} ${value}` : value;
     const ts = tokens(raw);
     if (!ts.length) continue;
-    if (neg) out.negs.push(...ts);
-    else if (quoted !== undefined && ts.length > 1) {
-      out.phrases.push(ts);
-      out.terms.push(...ts);
-      plain.push(raw);
-    } else {
-      out.terms.push(...ts);
-      plain.push(raw);
+    const phrase = quoted !== undefined && ts.length > 1;
+    if (neg) {
+      out.negs.push({ terms: ts, phrases: phrase ? [ts] : [] });
+      continue;
     }
+    out.terms.push(...ts);
+    if (phrase) {
+      out.phrases.push(ts);
+      out.units.push({ terms: ts, phrases: [ts], op });
+    } else ts.forEach((t, i) => out.units.push({ terms: [t], phrases: [], op: i ? 'near' : op }));
+    op = 'near';
+    plain.push(raw);
   }
   out.plain = plain.join(' ').trim();
   return out;
@@ -506,13 +583,23 @@ export class SearchIndex {
         if (id !== undefined) select(fi, id);
       }
     });
+    // Excluded values, from notFilters and `-field:value` text.
+    const unwant: (Uint8Array | null)[] = this.columns.map(() => null);
+    const deselect = (fi: number, id: number) => ((unwant[fi] ??= new Uint8Array(this.columns[fi].values.length))[id] = 1);
+    FACET_KEYS.forEach((k, fi) => {
+      for (const v of q.notFilters?.[k] ?? []) {
+        const id = lookup(fi, v);
+        if (id !== undefined) deselect(fi, id);
+      }
+    });
     const resolved: SearchResult['parsed'] = [];
-    for (const { facet, raw } of parsed.facets) {
+    for (const { facet, raw, neg } of parsed.facets) {
       const fi = FACET_KEYS.indexOf(facet);
       const id = this.resolveFacet(fi, raw);
+      resolved.push({ facet, raw, value: id === null ? null : this.columns[fi].values[id], neg });
       if (id === null) continue;
-      select(fi, id);
-      resolved.push({ facet, value: this.columns[fi].values[id] });
+      if (neg) deselect(fi, id);
+      else select(fi, id);
     }
     const active: number[] = [];
     want.forEach((w, fi) => w && active.push(fi));
@@ -522,6 +609,37 @@ export class SearchIndex {
     // Per doc: how many facets it fails, and which (when one), so each
     // facet's counts can ignore its own selection.
     const live = this.liveMask(opts.exclude);
+    unwant.forEach((u, fi) => {
+      if (!u) return;
+      const { start, vals } = this.columns[fi];
+      for (let i = 0; i < n; i++)
+        for (let j = start[i]; j < start[i + 1]; j++)
+          if (u[vals[j]]) {
+            live[i] = 0;
+            break;
+          }
+    });
+
+    // Terms: the pills, then the typed text. Negated ones become bans,
+    // which apply with or without other words.
+    const units: Unit[] = [];
+    const bans: Ban[] = [...parsed.negs];
+    for (const p of q.pills ?? []) {
+      const pp = parseText(p.text);
+      if (!pp.terms.length) continue;
+      if (p.neg) bans.push({ terms: pp.terms, phrases: pp.phrases });
+      else units.push({ terms: pp.terms, phrases: pp.phrases, op: p.op });
+    }
+    const typed = parsed.units.map((u) => ({ ...u }));
+    if (typed.length && typed[0].op === 'near' && q.nextOp) typed[0].op = q.nextOp;
+    units.push(...typed);
+    for (const b of bans) {
+      const need = new Set(b.terms);
+      const has = new Uint8Array(n);
+      for (const t of need) for (const d of this.postings.get(t)?.docs ?? []) has[d]++;
+      for (let i = 0; i < n; i++) if (has[i] === need.size && b.phrases.every((ph) => docs[i].hay.includes(` ${ph.join(' ')} `))) live[i] = 0;
+    }
+
     const fails = new Uint8Array(n);
     const failed = new Int8Array(n).fill(-1);
     for (const fi of active) {
@@ -543,56 +661,87 @@ export class SearchIndex {
     if (missing) fails.fill(NF);
 
     // ---- text
-    const textOn = parsed.terms.length > 0;
+    const textOn = units.length > 0;
     const lex = new Float32Array(n);
     const cover = new Float32Array(n);
     const ok = new Uint8Array(n);
     if (textOn) {
-      const last = parsed.terms.length - 1;
-      // Is the last word still being typed (no space after it)?
-      const typing = !/\s$/.test(q.text);
-      let idfTotal = 0;
-      const best = new Float32Array(n);
-      parsed.terms.forEach((term, ti) => {
-        const exp = this.expand(term, fuzz, typing && ti === last);
-        // The word's weight: its own idf, else that of its likeliest reading.
-        let idf = this.postings.get(term)?.idf ?? 0;
-        if (!idf) {
-          let df = 0;
-          for (const [t, w] of exp) {
-            const p = this.postings.get(t)!;
-            if (p.docs.length * w > df) [df, idf] = [p.docs.length * w, p.idf];
-          }
-        }
-        idf = Math.max(0.5, idf || 3);
-        idfTotal += idf;
-        best.fill(0);
-        for (const [t, weight] of exp) {
-          const p = this.postings.get(t)!;
-          const k = weight * p.idf;
-          for (let j = 0; j < p.docs.length; j++) {
-            const s = k * p.sat[j];
-            if (s > best[p.docs[j]]) best[p.docs[j]] = s;
-          }
-        }
-        for (let i = 0; i < n; i++)
-          if (best[i] > 0) {
-            lex[i] += best[i];
-            cover[i] += idf;
-          }
-      });
+      // Is the last typed word still being typed (no space after it)?
+      const typing = typed.length > 0 && !/\s$/.test(q.text);
       const needCover = fuzz <= 0.15 ? 0.999 : 1 - ((fuzz - 0.15) / 0.85) * 0.66;
-      const banned = new Uint8Array(n);
-      for (const neg of parsed.negs) for (const d of this.postings.get(neg)?.docs ?? []) banned[d] = 1;
-      // Phrases must appear in order; the whole query in order earns a bonus.
-      const whole = parsed.terms.length > 1 ? ` ${parsed.terms.join(' ')} ` : null;
+      const best = new Float32Array(n);
+      // A unit's score per doc (0: no match) and weight.
+      const scoreUnit = (u: Unit, last: boolean): { s: Float32Array; idf: number } => {
+        const s = new Float32Array(n);
+        const got = new Float32Array(n);
+        let idfSum = 0;
+        u.terms.forEach((term, ti) => {
+          const exp = this.expand(term, fuzz, last && ti === u.terms.length - 1);
+          // The word's weight: its own idf, else that of its likeliest reading.
+          let idf = this.postings.get(term)?.idf ?? 0;
+          if (!idf) {
+            let df = 0;
+            for (const [t, w] of exp) {
+              const p = this.postings.get(t)!;
+              if (p.docs.length * w > df) [df, idf] = [p.docs.length * w, p.idf];
+            }
+          }
+          idf = Math.max(0.5, idf || 3);
+          idfSum += idf;
+          best.fill(0);
+          for (const [t, weight] of exp) {
+            const p = this.postings.get(t)!;
+            const k = weight * p.idf;
+            for (let j = 0; j < p.docs.length; j++) {
+              const x = k * p.sat[j];
+              if (x > best[p.docs[j]]) best[p.docs[j]] = x;
+            }
+          }
+          for (let i = 0; i < n; i++)
+            if (best[i] > 0) {
+              s[i] += best[i];
+              got[i] += idf;
+            }
+        });
+        // A unit of several words needs as many of them as the whole query would.
+        for (let i = 0; i < n; i++) {
+          if (!s[i]) continue;
+          if (got[i] / idfSum < needCover || !u.phrases.every((ph) => docs[i].hay.includes(` ${ph.join(' ')} `))) s[i] = 0;
+        }
+        return { s, idf: idfSum };
+      };
+
+      // `or` merges a unit into the clause before it; `+` requires the
+      // clauses on both sides.
+      const clauses: { s: Float32Array; idf: number; required: boolean }[] = [];
+      units.forEach((u, ui) => {
+        const { s, idf } = scoreUnit(u, typing && ui === units.length - 1);
+        const prev = clauses[clauses.length - 1];
+        if (u.op === 'or' && prev) {
+          for (let i = 0; i < n; i++) if (s[i] > prev.s[i]) prev.s[i] = s[i];
+          prev.idf = Math.max(prev.idf, idf);
+          return;
+        }
+        if (u.op === 'and' && prev) prev.required = true;
+        clauses.push({ s, idf, required: u.op === 'and' && !!prev });
+      });
+      const idfTotal = clauses.reduce((a, c) => a + c.idf, 0);
+      const failed = new Uint8Array(n);
+      for (const c of clauses)
+        for (let i = 0; i < n; i++) {
+          if (c.s[i] > 0) {
+            lex[i] += c.s[i];
+            cover[i] += c.idf;
+          } else if (c.required) failed[i] = 1;
+        }
+      // The whole query in order earns a bonus.
+      const all = units.flatMap((u) => u.terms);
+      const whole = all.length > 1 && !units.some((u) => u.op === 'or') ? ` ${all.join(' ')} ` : null;
       for (let i = 0; i < n; i++) {
-        if (banned[i]) live[i] = 0;
         if (!lex[i]) continue;
         cover[i] /= idfTotal;
-        for (const ph of parsed.phrases) if (!docs[i].hay.includes(` ${ph.join(' ')} `)) cover[i] = 0;
         if (whole && docs[i].hay.includes(whole)) lex[i] *= 1.5;
-        ok[i] = cover[i] >= needCover ? 1 : 0;
+        ok[i] = !failed[i] && cover[i] >= needCover ? 1 : 0;
       }
     }
     let lexMax = 0;
@@ -603,10 +752,12 @@ export class SearchIndex {
     let sem: Float32Array | null = null;
     let prf: Float32Array | null = null;
     let sim: Float32Array | null = null;
-    if (this.vectors && textOn && parsed.plain) {
+    // The client embeds the same text: pills and typed words, syntax removed.
+    const plain = embeddingText(searchText(q));
+    if (this.vectors && textOn && plain) {
       if (opts.queryVector) {
         semantic = 'on';
-        const key = parsed.plain;
+        const key = plain;
         // A text always embeds to the same vector, so the text is the key.
         if (this.semCache?.key === key) sem = this.semCache.z;
         else {
@@ -705,6 +856,7 @@ export class SearchIndex {
       suggestions: q.text.trim() ? this.suggest(q.text, want, this.filteredCounts(live, fails)) : [],
       semantic,
       parsed: resolved,
+      text: q.text,
       ms: performance.now() - t0,
     };
   }

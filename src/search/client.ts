@@ -9,7 +9,7 @@
 import { useEffect, useRef } from 'react';
 import { create } from 'zustand';
 import { config } from '../config.ts';
-import { type ClipInfo, embeddingText, type PoolItem, type SearchQuery, type SearchResult } from './engine.ts';
+import { type ClipInfo, embeddingText, type PoolItem, type SearchQuery, type SearchResult, searchText } from './engine.ts';
 import type { FromSearch, IndexInfo, ToSearch } from './protocol.ts';
 
 interface SearchState {
@@ -111,7 +111,7 @@ export function useFeedSearch(pool: PoolItem[], query: SearchQuery, exclude: str
   }, [pool]);
 
   useEffect(() => {
-    const text = embeddingText(query.text);
+    const text = embeddingText(searchText(query));
     const model = info?.model ?? null;
     const changed = sentExclude.current !== exclude;
     sentExclude.current = exclude;
@@ -140,7 +140,7 @@ export function useFeedSearch(pool: PoolItem[], query: SearchQuery, exclude: str
           if (pending.current?.abort === abort) pending.current = null;
           // The query may have moved on (a filter, more typing) meanwhile.
           const now = latest.current;
-          if (embeddingText(now.text) === text) send({ type: 'query', seq: ++seq, query: now, vector: v });
+          if (embeddingText(searchText(now)) === text) send({ type: 'query', seq: ++seq, query: now, vector: v });
         },
         () => {},
       );
