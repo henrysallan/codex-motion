@@ -7,6 +7,7 @@ import {
   ArrowUpToLine,
   Bold,
   Crosshair,
+  Download,
   Frame as FrameIcon,
   Globe,
   Grid3x3,
@@ -42,6 +43,7 @@ import { Menu, type MenuEntry } from '../../ui/popover.tsx';
 import type { Rect } from '../camera.ts';
 import { engine, useEngineView } from '../engine.ts';
 import { plural } from '../format.ts';
+import { downloadClips } from '../download.ts';
 import { ingestFiles } from '../ingest.ts';
 import {
   deleteItems,
@@ -163,6 +165,11 @@ export function CanvasPane({ collectionId }: { collectionId: string }) {
       const frameIds = selection.filter((id) => frames[id]);
       const parent = placement && !multi ? ctrl.frameOf(placement.id) : undefined;
       const inside = frameIds.reduce((n, id) => n + ctrl.clipsIn(id), 0);
+      // Every clip selected, and every clip in a selected frame.
+      const clips = ctrl.assetIdsOf(selection);
+      const download: MenuEntry[] = clips.length
+        ? [{ label: clips.length === 1 && placement ? 'Download' : `Download ${plural(clips.length, 'clip')}`, icon: <Download size={15} />, onSelect: () => void downloadClips(clips) }]
+        : [];
       return [
         ...(noteIds.length ? textMenu(collectionId, noteIds.map((id) => notes[id]), () => ctrl.editNote(noteIds[0])) : []),
         ...(frameIds.length
@@ -170,6 +177,7 @@ export function CanvasPane({ collectionId }: { collectionId: string }) {
               { content: <FrameSwatches collectionId={collectionId} ids={frameIds} /> },
               'separator' as const,
               { label: frameIds.length > 1 ? 'Remove frames, keep clips' : 'Remove frame, keep clips', icon: <Ungroup size={15} />, onSelect: () => removeFrames(collectionId, frameIds) },
+              ...(placement ? [] : download),
               'separator' as const,
             ]
           : []),
@@ -178,6 +186,7 @@ export function CanvasPane({ collectionId }: { collectionId: string }) {
               { label: 'Focus', icon: <ScanEye size={15} />, trail: 'Double-click', onSelect: () => ctrl.enterFocus(placement.id) },
               { label: 'Find similar', icon: <Sparkles size={15} />, trail: 'M2', disabled: true },
               { label: 'Use as cover', icon: <ImageIcon size={15} />, onSelect: () => setCover(collectionId, placement.assetId) },
+              ...download,
               ...(parent
                 ? [
                     { label: 'Select frame', icon: <SquareDashedMousePointer size={15} />, onSelect: () => setSelection([parent.id]) },
@@ -187,6 +196,8 @@ export function CanvasPane({ collectionId }: { collectionId: string }) {
               'separator' as const,
             ]
           : []),
+        // A text box right-clicked in a selection with clips.
+        ...(!placement && !frameIds.length && download.length ? [...download, 'separator' as const] : []),
         ...(multi
           ? [
               { label: 'Arrange as grid', icon: <LayoutGrid size={15} />, onSelect: () => ctrl.arrangeSelection('grid') },

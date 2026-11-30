@@ -64,6 +64,21 @@ function mediaKey(url: string): string | null {
 // fetched before.
 const localPaths = (key: string) => [key, `cache/${key}`];
 
+// This device's copy of a file, if it has one: an opfs: path, or a media
+// URL ingested or fetched here before. For saving a clip (src/app/download.ts).
+export async function localFile(url: string): Promise<File | null> {
+  if (url.startsWith('blob:')) return null;
+  const key = url.startsWith('opfs:') ? null : mediaKey(url);
+  for (const path of url.startsWith('opfs:') ? [url.slice(5)] : key ? localPaths(key) : []) {
+    try {
+      return await opfsFile(path);
+    } catch {
+      // Not here (or being written); try the next place.
+    }
+  }
+  return null;
+}
+
 export async function loadBytes(url: string): Promise<ArrayBuffer> {
   if (url.startsWith('opfs:')) return readOpfs(url.slice(5));
   if (url.startsWith('blob:')) return fetchBytes(url);

@@ -1229,6 +1229,18 @@ export class BoardController {
     return this.children.get(frameId)?.length ?? 0;
   }
 
+  // The assets of the clips among `ids`, and of the clips in any frames
+  // among them, each once.
+  assetIdsOf(ids: string[]): string[] {
+    const out = new Set<string>();
+    for (const id of ids) {
+      const p = this.placements.get(id);
+      if (p) out.add(p.assetId);
+      for (const c of this.children.get(id) ?? []) out.add(c.assetId);
+    }
+    return [...out];
+  }
+
   // Animates freshly added clips in from where they were dropped, selects
   // them, and pans to reveal them if they landed off screen.
   private flyIn(ids: string[], from: { x: number; y: number } | null): void {

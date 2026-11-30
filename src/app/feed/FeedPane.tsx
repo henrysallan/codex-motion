@@ -6,14 +6,15 @@
 // the top narrows and reorders the tiles (FeedSearch.tsx, src/search). The
 // view options (ViewMenu.tsx) switch between the grid and a database list,
 // and set sizes, the grid's gutter and the list's columns (layout.ts).
-// With dev tools on (src/app/devtools.ts), right-clicking a selection can
-// delete it from the database.
+// Right-clicking a clip (or the selection) downloads its files
+// (src/app/download.ts); with dev tools on (src/app/devtools.ts) it can
+// also delete them from the database.
 //
 // The library runs to thousands of clips, so only tiles near the viewport
 // are mounted, and the engine gets items for a wider band: it loads sprites
 // two viewports either side of the visible area, and needs the items to.
 
-import { Check, Copy, Crosshair, EyeOff, FolderPlus, Plus, Search, SearchX, Shuffle, Sparkles, Trash2, X } from 'lucide-react';
+import { Check, Copy, Crosshair, Download, EyeOff, FolderPlus, Plus, Search, SearchX, Shuffle, Sparkles, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { AssetRecord } from '../../data/model.ts';
 import type { OverlayRect, ViewItem } from '../../engine/protocol.ts';
@@ -25,6 +26,7 @@ import { Menu, Popover, useMenu } from '../../ui/popover.tsx';
 import { engine } from '../engine.ts';
 import { addAssets } from '../actions.ts';
 import { removeFromLibrary, useDevToolsOn } from '../devtools.ts';
+import { downloadClips } from '../download.ts';
 import { type DropTarget, dropTargets } from '../events.ts';
 import { plural } from '../format.ts';
 import { coverCrop, fractionAcross, rowsInBand, ScrollSurface, type ScrollWindow, type SurfaceHandle } from '../ScrollSurface.tsx';
@@ -78,8 +80,8 @@ export function FeedPane() {
   const [addAnchor, setAddAnchor] = useState<HTMLElement | null>(null);
   const anchorRef = useRef<number | null>(null);
   const devTools = useDevToolsOn();
-  const devMenu = useMenu();
-  const [devIds, setDevIds] = useState<string[]>([]);
+  const tileMenu = useMenu();
+  const [menuIds, setMenuIds] = useState<string[]>([]);
 
   const collected = useMemo(() => collectedAssetIds(placements), [placements]);
   // Uploads only once their uploader shares them.
@@ -272,7 +274,6 @@ export function FeedPane() {
 
   // Right-clicking a clip outside the selection acts on that clip alone.
   const onTileMenu = (e: React.MouseEvent, index: number) => {
-    if (!devTools) return;
     e.preventDefault();
     const id = tiles[index].asset.id;
     const ids = selected.has(id) ? selection : [id];
@@ -280,8 +281,8 @@ export function FeedPane() {
       select(ids);
       anchorRef.current = index;
     }
-    setDevIds(ids);
-    devMenu.open({ x: e.clientX, y: e.clientY });
+    setMenuIds(ids);
+    tileMenu.open({ x: e.clientX, y: e.clientY });
   };
 
   const copyIds = (ids: string[]) =>
@@ -407,15 +408,21 @@ export function FeedPane() {
         })}
       </ScrollSurface>
       {addAnchor && <AddToPopover anchor={addAnchor} assetIds={selection} onClose={() => setAddAnchor(null)} onAdded={() => select([])} />}
-      {devMenu.anchor && (
+      {tileMenu.anchor && (
         <Menu
-          anchor={devMenu.anchor}
-          onClose={devMenu.close}
+          anchor={tileMenu.anchor}
+          onClose={tileMenu.close}
           items={[
-            { title: `Dev tools · ${plural(devIds.length, 'clip')}` },
-            { label: devIds.length === 1 ? 'Copy ID' : 'Copy IDs', icon: <Copy size={14} />, onSelect: () => void copyIds(devIds) },
-            'separator',
-            { label: 'Delete from database…', icon: <Trash2 size={14} />, danger: true, onSelect: () => void removeClips(devIds) },
+            { label: menuIds.length === 1 ? 'Download' : `Download ${plural(menuIds.length, 'clip')}`, icon: <Download size={14} />, onSelect: () => void downloadClips(menuIds) },
+            ...(devTools
+              ? [
+                  'separator' as const,
+                  { title: `Dev tools · ${plural(menuIds.length, 'clip')}` },
+                  { label: menuIds.length === 1 ? 'Copy ID' : 'Copy IDs', icon: <Copy size={14} />, onSelect: () => void copyIds(menuIds) },
+                  'separator' as const,
+                  { label: 'Delete from database…', icon: <Trash2 size={14} />, danger: true, onSelect: () => void removeClips(menuIds) },
+                ]
+              : []),
           ]}
         />
       )}
