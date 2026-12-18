@@ -9,7 +9,9 @@
 //   DELETE   …?uploadId=…              abort
 //   DELETE   /media/<hash>/             delete all of a deleted upload's files
 //
-//   GET      /media/search/<hash>.json|.vec   the search index (immutable)
+//   GET      /media/search/<hash>.json|.vec|.lda
+//                                             the search index and board
+//                                             search's whitening (immutable)
 //   GET      /media/search/manifest.json      points at the current index; not
 //                                             cached, and the admin token may
 //                                             replace it (scripts/search-index.ts)
@@ -38,7 +40,7 @@ export interface Env {
 
 const KEY = /^media\/[0-9a-f]{16}\/(l0\.trl0|l1\.mp4|l2\.mp4|original\.[a-z0-9]{1,8})$/;
 const PREFIX = /^media\/([0-9a-f]{16})\/$/;
-const SEARCH_KEY = /^media\/search\/([0-9a-f]{16}\.(json|vec)|manifest\.json)$/;
+const SEARCH_KEY = /^media\/search\/([0-9a-f]{16}\.(json|vec|lda)|manifest\.json)$/;
 const MANIFEST = 'media/search/manifest.json';
 const MAX_PUT = 95 * 1024 * 1024;
 const IMMUTABLE = 'public, max-age=31536000, immutable';
@@ -67,6 +69,7 @@ const TYPES: Record<string, string> = {
   trl0: 'application/octet-stream',
   json: 'application/json',
   vec: 'application/octet-stream',
+  lda: 'application/octet-stream',
 };
 
 function json(body: unknown, status = 200): Response {

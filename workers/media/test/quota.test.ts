@@ -1,4 +1,4 @@
-// Checks the media Worker's upload quota against a local R2 bucket, with
+// Checks the media Worker's upload quota and search index against a local R2 bucket, with
 // Supabase faked: run with `node --test workers/media/test/*.test.ts`.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -39,7 +39,7 @@ before(async () => {
       script: code,
       compatibilityDate: '2026-10-01',
       r2Buckets: ['MEDIA'],
-      bindings: { SUPABASE_URL: 'http://supabase.test', SUPABASE_ANON_KEY: 'anon' },
+      bindings: { SUPABASE_URL: 'http://supabase.test', SUPABASE_ANON_KEY: 'anon', ADMIN_TOKEN: 'admin-test' },
       outboundService: supabase as never,
     }),
     logRequests: false,
@@ -170,4 +170,17 @@ test('a malformed path is a 400, and nothing is sniffed', async () => {
     assert.equal(read.headers.get('X-Content-Type-Options'), 'nosniff');
     await read.arrayBuffer();
   }
+});
+
+test("the search index and its whitening are the admin's to write, and immutable", async () => {
+  const lda = 'media/search/00000000000000ab.lda';
+  assert.equal((await put(lda, 64)).status, 403);
+  assert.equal((await put(lda, 64, 'admin-test')).status, 201);
+  const read = await send(lda, { method: 'GET' });
+  assert.equal(read.status, 200);
+  assert.equal(read.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+  assert.equal(read.headers.get('Content-Type'), 'application/octet-stream');
+  assert.equal((await read.arrayBuffer()).byteLength, 64);
+  // Anything else under media/search/ is no key at all.
+  assert.equal((await put('media/search/00000000000000ab.bin', 64, 'admin-test')).status, 404);
 });
