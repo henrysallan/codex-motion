@@ -4,6 +4,7 @@
 
 import { type SearchBundle, type SearchManifest, unpackVectors, vectorBytes } from './bundle.ts';
 import { type PoolDoc, type PoolItem, SearchIndex } from './engine.ts';
+import { unpackWhitening } from './whiten.ts';
 import type { FromSearch, ToSearch } from './protocol.ts';
 
 const post = (msg: FromSearch) => (self as unknown as Worker).postMessage(msg);
@@ -24,6 +25,26 @@ let extras: Map<string, PoolDoc> | null = null;
 
 const empty: SearchBundle = { version: 1, built: '', sites: {}, pages: [], docs: [] };
 
+// Board search's whitening, fetched the first time a board is searched
+// once the vectors are in; until then boards measure from the library's mean.
+let whitening: { url: string; encoding: SearchManifest['whiteningEncoding']; dims: number } | null = null;
+let whiteningAsked = false;
+let vectorsIn = false;
+
+function fetchWhitening(): void {
+  if (whiteningAsked || !whitening || !vectorsIn || !index) return;
+  whiteningAsked = true;
+  const { url, encoding, dims } = whitening;
+  fetch(url)
+    .then((r) => (r.ok ? vectorBytes(r, encoding) : Promise.reject(new Error(`whitening ${r.status}`))))
+    .then((buf) => {
+      index!.setWhitening(unpackWhitening(buf, dims));
+      stale = true;
+      schedule();
+    })
+    .catch((e: Error) => console.warn(`search: ${e.message}; boards measure from the library's mean`));
+}
+
 // The text first: search starts on it while the vectors, eight times its
 // size, are still coming.
 async function load(manifestUrl: string, base: string): Promise<void> {
@@ -33,6 +54,7 @@ async function load(manifestUrl: string, base: string): Promise<void> {
     const res = await fetch(manifestUrl, { cache: 'no-cache' });
     if (!res.ok) throw new Error(`no search index (${res.status})`);
     m = (await res.json()) as SearchManifest;
+    if (m.whitening) whitening = { url: url(m.whitening), encoding: m.whiteningEncoding, dims: m.dims };
     const vec = m.vectors
       ? fetch(url(m.vectors)).then((r) => (r.ok ? vectorBytes(r, m.vectorsEncoding) : null)).catch(() => null)
       : Promise.resolve(null);
@@ -49,6 +71,8 @@ async function load(manifestUrl: string, base: string): Promise<void> {
         return;
       }
       post({ type: 'ready', info: { count: m.count, built: m.built, model: m.model, dims: m.dims } });
+      vectorsIn = true;
+      if (current?.board) fetchWhitening();
       stale = true;
       schedule();
     });
@@ -94,7 +118,7 @@ function run(): void {
   const q = current;
   if (!q || !stale) return;
   stale = false;
-  const result = index.search(q.query, { queryVector: q.vector, partial: q.partial, exclude });
+  const result = index.search(q.query, { queryVector: q.vector, partial: q.partial, exclude, board: q.board });
   post({ type: 'result', seq: q.seq, result });
 }
 
@@ -109,6 +133,7 @@ self.onmessage = (e: MessageEvent<ToSearch>) => {
   } else if (msg.type === 'query') {
     if (msg.exclude !== undefined) exclude = msg.exclude ? new Set(msg.exclude) : undefined;
     current = msg;
+    if (msg.board) fetchWhitening();
     schedule();
   } else if (msg.type === 'describe') describe(msg.ids);
 };

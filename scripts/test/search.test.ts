@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { packVectors, type SearchBundle, type SearchDoc, unpackVectors } from '../../src/search/bundle.ts';
-import { emptyQuery, parseText, type PoolItem, type SearchQuery, SearchIndex } from '../../src/search/engine.ts';
+import { boardStrands, emptyQuery, parseText, type PoolItem, type SearchQuery, SearchIndex } from '../../src/search/engine.ts';
+import { buildWhitening, packWhitening, unpackWhitening, whitened } from '../../src/search/whiten.ts';
 import { classify, colorsOf, PROJECT_TYPES, SECTORS, splitStudios, yearOf } from '../../src/search/taxonomy.ts';
 
 const DIMS = 8;
@@ -250,4 +251,153 @@ test('int8 vectors keep their ranking', () => {
   const exact = vs.map((v, i) => [i, v.reduce((s, x, k) => s + x * target[k], 0)]).sort((a, b) => b[1] - a[1]);
   const approx = vs.map((_, i) => [i, packed.scales[i] * Array.from(packed.data.subarray(i * 32, i * 32 + 32)).reduce((s, x, k) => s + x * target[k], 0)]).sort((a, b) => b[1] - a[1]);
   assert.deepEqual(approx.slice(0, 10).map((x) => x[0]), exact.slice(0, 10).map((x) => x[0]));
+});
+
+const items = (ids: string[], frame: string | null = null) => ids.map((id) => ({ id, frame }));
+
+// Two strands of look (axes 0 and 2, each clip nudged a little its own
+// way), six clips each, and filler elsewhere. `tags` gives the strands tags.
+function strandLibrary(tags = false) {
+  const dims = 16;
+  const unit = (v: number[]) => {
+    const n = Math.hypot(...v);
+    return Float32Array.from(v, (x) => x / n);
+  };
+  const near = (axis: number, j: number) => unit(Array.from({ length: dims }, (_, k) => (k === axis ? 1 : k === 8 + (j % 8) ? 0.25 : 0)));
+  const docs: SearchDoc[] = [];
+  const vectors: Float32Array[] = [];
+  for (let j = 0; j < 6; j++) {
+    docs.push(doc(`m${j}`, `Metal ${j}`, -1, '', tags ? ['technique:3d-render', 'visual:chrome'] : []));
+    vectors.push(near(0, j));
+    docs.push(doc(`t${j}`, `Type ${j}`, -1, '', tags ? ['technique:kinetic-type', 'visual:black'] : []));
+    vectors.push(near(2, j));
+  }
+  for (let i = 0; i < 60; i++) {
+    docs.push(doc(`f${i}`, `Filler ${i}`, -1, '', tags ? [`visual:filler-${i % 5}`] : []));
+    vectors.push(unit(Array.from({ length: dims }, (_, k) => (k === 4 + (i % 3) ? 1 : k === 5 + ((i + 1) % 3) ? 0.4 : 0))));
+  }
+  const bundle: SearchBundle = { version: 1, built: '', sites: {}, pages: [], docs };
+  const packed = unpackVectors(packVectors(vectors, dims).buffer, docs.length, dims);
+  const index = new SearchIndex(bundle, packed);
+  index.setPool(docs.map((d) => ({ id: d.id, name: d.title, width: d.width, height: d.height, duration: d.duration, added: 0 })));
+  return { index, packed, vectors, docs };
+}
+
+test('a board ranks what would fit it, leaving out what is already on it', () => {
+  const { index } = library();
+  const r = index.search(q({ board: 'board-1', fuzziness: 0.75 }), { board: items(['a1', 'b1']) });
+  assert.ok(!r.ids.includes('a1') && !r.ids.includes('b1'), `got ${r.ids}`);
+  assert.ok(r.ids.includes('c1') && r.ids.includes('b2'), `got ${r.ids}`);
+  assert.ok(!r.ids.some((id) => id.startsWith('f')), `filler got in: ${r.ids}`);
+  assert.deepEqual(r.board, { clips: 2, compared: 2, tagged: 2, strands: 0, whitened: false });
+  assert.equal(r.textMatches, 0);
+});
+
+test('a board without its clips, or with nothing to compare, finds nothing', () => {
+  const { index } = library();
+  // No clips sent: the board is ignored.
+  assert.equal(index.search(q({ board: 'board-1' })).ids.length, index.size);
+  const empty = index.search(q({ board: 'board-1' }), { board: [] });
+  assert.deepEqual(empty.ids, []);
+  assert.deepEqual(empty.board, { clips: 0, compared: 0, tagged: 0, strands: 0, whitened: false });
+  // A clip the index knows nothing about.
+  assert.deepEqual(index.search(q({ board: 'board-1' }), { board: items(['upload-1']) }).board, { clips: 1, compared: 0, tagged: 0, strands: 0, whitened: false });
+});
+
+test('a board of two looks finds more of each, taking turns', () => {
+  const { index } = strandLibrary();
+  const board = items(['m0', 'm1', 'm2', 'm3', 't0', 't1', 't2', 't3']);
+  const r = index.search(q({ board: 'b', fuzziness: 0.5 }), { board });
+  assert.equal(r.board?.strands, 2);
+  assert.deepEqual([...r.ids].sort(), ['m4', 'm5', 't4', 't5']);
+  // One of each first, not both of the stronger strand.
+  assert.notEqual(r.ids[0][0], r.ids[1][0], `got ${r.ids}`);
+});
+
+test('a board that is much of a small library still finds what comes close', () => {
+  // Ten clips of one look on the board, two more that come near it, and a
+  // crowd of 20 elsewhere: the board's own clips mustn't set the bar.
+  const dims = 16;
+  const unit = (v: number[]) => {
+    const n = Math.hypot(...v);
+    return Float32Array.from(v, (x) => x / n);
+  };
+  const docs: SearchDoc[] = [];
+  const vectors: Float32Array[] = [];
+  for (let j = 0; j < 10; j++) {
+    docs.push(doc(`b${j}`, `Board ${j}`, -1, '', []));
+    vectors.push(unit(Array.from({ length: dims }, (_, k) => (k === 0 ? 1 : k === 8 + (j % 8) ? 0.25 : 0))));
+  }
+  for (let j = 0; j < 2; j++) {
+    docs.push(doc(`c${j}`, `Close ${j}`, -1, '', []));
+    vectors.push(unit(Array.from({ length: dims }, (_, k) => (k === 0 ? 1 : k === 3 + j ? 0.9 : 0))));
+  }
+  for (let i = 0; i < 20; i++) {
+    docs.push(doc(`f${i}`, `Filler ${i}`, -1, '', []));
+    vectors.push(unit(Array.from({ length: dims }, (_, k) => (k === 5 + (i % 3) ? 1 : k === 6 + ((i + 1) % 3) ? 0.4 : 0))));
+  }
+  const index = new SearchIndex({ version: 1, built: '', sites: {}, pages: [], docs }, unpackVectors(packVectors(vectors, dims).buffer, docs.length, dims));
+  index.setPool(docs.map((d) => ({ id: d.id, name: d.title, width: d.width, height: d.height, duration: d.duration, added: 0 })));
+  const r = index.search(q({ board: 'b', fuzziness: 0.5 }), { board: items(docs.slice(0, 10).map((d) => d.id)) });
+  assert.deepEqual([...r.ids].sort(), ['c0', 'c1']);
+});
+
+test("a board's frames are its strands", () => {
+  const { index } = strandLibrary();
+  // Two frames, and two loose clips that join the frame they look like.
+  const board = [...items(['m0', 'm1', 'm2'], 'frame-metal'), ...items(['t0', 't1', 't2'], 'frame-type'), ...items(['m3', 't3'])];
+  const r = index.search(q({ board: 'b', fuzziness: 0.5 }), { board });
+  assert.equal(r.board?.strands, 2);
+  assert.deepEqual([...r.ids].sort(), ['m4', 'm5', 't4', 't5']);
+  assert.notEqual(r.ids[0][0], r.ids[1][0], `got ${r.ids}`);
+  // A frame of one clip isn't a strand: with no others, k-means decides.
+  const single = index.search(q({ board: 'b' }), { board: [...items(['m0'], 'lonely'), ...items(['m1', 't0'])] });
+  assert.equal(single.board?.strands, 0);
+});
+
+test('strands come from frames first, then loose clips by look', () => {
+  const unit = (axis: number, j: number) => Float32Array.from({ length: 8 }, (_, k) => (k === axis ? 1 : k === 4 + (j % 4) ? 0.2 : 0)).map((x, _k, a) => x / Math.hypot(...a));
+  const vs = [unit(0, 0), unit(0, 1), unit(1, 0), unit(1, 1), unit(1, 2), unit(1, 3), unit(2, 0)];
+  const frames = ['f', 'f', null, null, null, null, null];
+  const strands = boardStrands(vs, frames);
+  assert.deepEqual(strands[0].members, [0, 1]);
+  // Five loose clips make strands of their own; the odd one out joins one.
+  assert.equal(strands.flatMap((s) => s.members).length, vs.length);
+  assert.ok(strands.length >= 2);
+  assert.deepEqual(boardStrands(vs.slice(0, 3), ['f', 'f', null]).map((s) => s.members), [[0, 1, 2]]);
+});
+
+test('whitening survives packing, and a board measured through it still fits', () => {
+  const { index, packed } = strandLibrary();
+  const w = buildWhitening(packed);
+  const back = unpackWhitening(packWhitening(w).buffer, w.dims);
+  assert.equal(back.ridge, 3);
+  assert.ok(Math.max(...back.inverse.map((x, i) => Math.abs(x - w.inverse[i]))) < 1e-6);
+  // P is symmetric, and (Σ + λI) P = I.
+  assert.ok(Math.abs(back.inverse[1 * w.dims + 2] - back.inverse[2 * w.dims + 1]) < 1e-6);
+  const D = w.dims;
+  const x = Float32Array.from({ length: D }, (_, k) => Math.sin(k + 1));
+  const px = whitened(w, Float32Array.from(x, (v, k) => v + w.mean[k]));
+  assert.equal(px.length, D);
+  index.setWhitening(back);
+  const r = index.search(q({ board: 'b', fuzziness: 0.5 }), { board: items(['m0', 'm1', 'm2', 'm3', 't0', 't1', 't2', 't3']) });
+  assert.equal(r.board?.whitened, true);
+  assert.deepEqual([...r.ids].sort(), ['m4', 'm5', 't4', 't5']);
+});
+
+test('without vectors, a board goes by the tags its clips share', () => {
+  const { docs } = strandLibrary(true);
+  // The same library, text only: no vectors at all.
+  const bundle: SearchBundle = { version: 1, built: '', sites: {}, pages: [], docs };
+  const index = new SearchIndex(bundle, null);
+  index.setPool(docs.map((d) => ({ id: d.id, name: d.title, width: d.width, height: d.height, duration: d.duration, added: 0 })));
+  const r = index.search(q({ board: 'b', fuzziness: 0.5 }), { board: items(['m0', 'm1', 'm2']) });
+  assert.deepEqual(r.board, { clips: 3, compared: 0, tagged: 3, strands: 0, whitened: false });
+  assert.deepEqual([...r.ids].sort(), ['m3', 'm4', 'm5']);
+});
+
+test('a board narrows text, and text narrows a board', () => {
+  const { index } = library();
+  const r = index.search(q({ text: 'blue ', board: 'board-1', fuzziness: 0.75 }), { board: items(['b1']), queryVector: null });
+  assert.deepEqual(r.ids, ['b2']);
 });

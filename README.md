@@ -173,7 +173,8 @@ sliders button opens the panel: a **fuzziness** slider, the order (best
 match, shuffle, newest) and every facet with live counts: technique, content
 (logo reveal, UI motion...), project type, studio, client, sector, source
 site, colour, camera, easing, pacing, aspect, length, year. Select clips and
-press **Similar** for more that look like them. `/` focuses the search.
+press **Similar** for more that look like them. `/` focuses the search; typed
+at the start of a word in it, `/` opens the slash commands.
 
 - **Where it runs.** All of it runs in a worker (`src/search/`), over an index
   that `npm run index` builds into `public/media/search/` from
@@ -197,6 +198,19 @@ press **Similar** for more that look like them. `/` focuses the search.
   (some words, plus anything that resembles the query, about the top 10%).
   "zebra" matches no words in the library; at *Related* it finds 35
   black-and-white stripe pieces.
+- **Boards.** `/board` (or "Find clips that fit" on a collection) picks one
+  of your boards, and the Feed ranks clips by how well they'd fit it,
+  leaving out what's already on it. The board's frames are its strands
+  (else its clips split into a few by look); a clip scores by the strand it
+  fits best and the board as a whole, by look and a little by shared tags,
+  and strands take turns at the top. Look is measured from the library's
+  mean through its inverse covariance (`src/search/whiten.ts`), so what
+  every clip shares counts for nothing; `npm run index` builds that into a
+  1.2 MB `.lda` file the worker fetches on the first board search, and
+  `node scripts/search-whiten.ts [--upload]` adds one to a live index
+  built elsewhere. `node scripts/board-eval.ts` measures it on boards made
+  from the live index: over three seeds, 2.5x as many clips sharing a
+  board's theme in its top 50 as the board's mean vector finds.
 - **Facets** come from the scraped page (studio, client, year, site) and the
   tags. Studios' own tags ("Motion Graphics & Film", "Fintech") map onto
   fixed project types and sectors in `src/search/taxonomy.ts`; anything

@@ -3,6 +3,7 @@
 // highlighted command, and a space after a command's full name runs it.
 
 import { type LucideIcon, ListChecks } from 'lucide-react';
+import { fuzzy } from '../fuzzy.ts';
 import { ensureCaretLine, setCheck } from './lines.ts';
 
 export interface SlashCommand {
@@ -39,8 +40,7 @@ export function slashQuery(before: string): string | null {
 
 // Commands matching a query, best first.
 export function matchCommands(query: string): SlashCommand[] {
-  const q = query.toLowerCase();
-  return COMMANDS.map((c) => ({ c, s: Math.max(...[c.label.toLowerCase(), ...c.names].map((n) => score(q, n))) }))
+  return COMMANDS.map((c) => ({ c, s: Math.max(...[c.label, ...c.names].map((n) => fuzzy(query, n)?.score ?? 0)) }))
     .filter((m) => m.s > 0)
     .sort((a, b) => b.s - a.s)
     .map((m) => m.c);
@@ -50,22 +50,4 @@ export function matchCommands(query: string): SlashCommand[] {
 export function exactCommand(query: string): SlashCommand | undefined {
   const q = query.toLowerCase();
   return COMMANDS.find((c) => c.names.includes(q));
-}
-
-// Prefix beats substring beats the query's letters in order; within each,
-// earlier and tighter matches win.
-function score(q: string, name: string): number {
-  if (!q) return 1;
-  if (name.startsWith(q)) return 300 - name.length;
-  const at = name.indexOf(q);
-  if (at >= 0) return 200 - at;
-  let from = 0;
-  let gaps = 0;
-  for (const ch of q) {
-    const i = name.indexOf(ch, from);
-    if (i < 0) return 0;
-    gaps += i - from;
-    from = i + 1;
-  }
-  return Math.max(1, 100 - gaps);
 }

@@ -10,7 +10,7 @@
 import { useEffect, useRef } from 'react';
 import { create } from 'zustand';
 import { config } from '../config.ts';
-import { type ClipInfo, embeddingText, type PoolItem, type SearchQuery, type SearchResult } from './engine.ts';
+import { type BoardItem, type ClipInfo, embeddingText, type PoolItem, type SearchQuery, type SearchResult } from './engine.ts';
 import type { FromSearch, IndexInfo, ToSearch } from './protocol.ts';
 
 interface SearchState {
@@ -138,15 +138,18 @@ function combined(texts: string[]): { vector: Float32Array | null | undefined; p
   return { vector: mean, partial: waiting };
 }
 
-// Keeps the worker's pool and query in step with the Feed. `exclude` is
-// compared by identity, so pass a memoised array.
-export function useFeedSearch(pool: PoolItem[], query: SearchQuery, exclude: string[] | null): void {
+// Keeps the worker's pool and query in step with the Feed. `exclude` and
+// `board` (the clips on query.board) are compared by identity, so pass
+// memoised arrays.
+export function useFeedSearch(pool: PoolItem[], query: SearchQuery, exclude: string[] | null, board: BoardItem[] | null = null): void {
   const info = useSearch((s) => s.info);
   const sentExclude = useRef<string[] | null | undefined>(undefined);
   // Embeddings on their way, by text.
   const inflight = useRef(new Map<string, { abort: AbortController; timer: number; typed: boolean }>());
   const latest = useRef(query);
   latest.current = query;
+  const latestBoard = useRef(board);
+  latestBoard.current = board;
   const model = info?.model ?? null;
 
   useEffect(() => {
@@ -165,7 +168,7 @@ export function useFeedSearch(pool: PoolItem[], query: SearchQuery, exclude: str
     const post = (q: SearchQuery, withExclude: boolean) => {
       const texts = model ? pieces(q).map((p) => p.text) : [];
       const { vector, partial } = texts.length ? combined(texts) : { vector: null, partial: false };
-      send({ type: 'query', seq: ++seq, query: q, vector, ...(partial ? { partial } : {}), ...(withExclude ? { exclude } : {}) });
+      send({ type: 'query', seq: ++seq, query: q, vector, board: latestBoard.current, ...(partial ? { partial } : {}), ...(withExclude ? { exclude } : {}) });
     };
     post(query, changed);
     if (!model || !canEmbed()) return;
@@ -196,5 +199,5 @@ export function useFeedSearch(pool: PoolItem[], query: SearchQuery, exclude: str
       );
       inflight.current.set(text, { abort, timer, typed });
     }
-  }, [query, exclude, model]);
+  }, [query, exclude, board, model]);
 }

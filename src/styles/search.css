@@ -114,6 +114,42 @@
   cursor: pointer;
 }
 
+/* The board a /board search fits (FeedSearch.tsx). */
+.fs-chip.board {
+  padding-left: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.fs-chip.board .k {
+  color: inherit;
+  opacity: 0.75;
+}
+
+.fs-chip.board .v {
+  cursor: pointer;
+}
+
+.fs-chip.board button {
+  color: inherit;
+}
+
+/* A slash command waiting for its argument, before the field. */
+.fs-cmd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px 0 6px;
+  border: 1px dashed var(--accent);
+  border-radius: var(--pill);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 550;
+  animation: pop-in 0.12s ease-out;
+}
+
 .fs-chip.neg {
   background: var(--red-soft);
 }
@@ -257,6 +293,68 @@
   color: var(--text-3);
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
+}
+
+/* The slash command menu and the board picker. */
+.fs-menu-title {
+  padding: 4px 8px 3px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.fs-menu-empty {
+  padding: 7px 8px;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.fs-option .ic {
+  flex: none;
+  color: var(--text-3);
+}
+
+.fs-option[aria-selected='true'] .ic {
+  color: var(--accent);
+}
+
+.fs-option.cmd .slash {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.fs-option.cmd .hint {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fs-option.board .v mark {
+  background: none;
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.fs-option.board .path {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fs-option.board.empty {
+  cursor: default;
+  opacity: 0.5;
 }
 
 .fs-swatch {

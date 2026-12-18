@@ -13,9 +13,10 @@ import { gzipSync } from 'node:zlib';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { EmbeddingIndex, Library } from '../src/media/library.ts';
-import { packVectors, type SearchBundle, type SearchDoc, type SearchManifest, type SearchPage } from '../src/search/bundle.ts';
+import { packVectors, type SearchBundle, type SearchDoc, type SearchManifest, type SearchPage, unpackVectors } from '../src/search/bundle.ts';
 import { hostLabel, searchDoc, searchPage } from '../src/search/docs.ts';
 import { splitStudios } from '../src/search/taxonomy.ts';
+import { buildWhitening, packWhitening } from '../src/search/whiten.ts';
 import { arg } from './lib/ffmpeg.ts';
 
 const outRoot = path.resolve(arg('out', 'public/media'));
@@ -100,11 +101,16 @@ const hash = hashOf(json);
 // for their own content, so a text-only rebuild keeps their URL (and cache).
 const vecGz = vectors ? gzipSync(vectors, { level: 9 }) : null;
 const vecHash = vectors ? hashOf(vectors) : null;
+// Board search's whitening, from the same vectors (a few seconds per
+// 10,000 clips).
+const lda = vectors && docs.length >= 50 ? packWhitening(buildWhitening(unpackVectors(vectors.buffer, docs.length, dims))) : null;
+const ldaGz = lda ? gzipSync(lda, { level: 9 }) : null;
 fs.mkdirSync(searchDir, { recursive: true });
 const keyOf = (file: string) => path.relative(publicRoot, path.join(searchDir, file)).split(path.sep).join('/');
-const files = { bundle: `${hash}.json`, vectors: vecHash ? `${vecHash}.vec` : null };
+const files = { bundle: `${hash}.json`, vectors: vecHash ? `${vecHash}.vec` : null, whitening: lda ? `${hashOf(lda)}.lda` : null };
 fs.writeFileSync(path.join(searchDir, files.bundle), json);
 if (vecGz && files.vectors) fs.writeFileSync(path.join(searchDir, files.vectors), vecGz);
+if (ldaGz && files.whitening) fs.writeFileSync(path.join(searchDir, files.whitening), ldaGz);
 const manifest: SearchManifest = {
   version: 1,
   built: bundle.built,
@@ -114,13 +120,17 @@ const manifest: SearchManifest = {
   model,
   dims,
   ...(vecGz ? { vectorsEncoding: 'gzip' as const } : {}),
+  whitening: files.whitening ? keyOf(files.whitening) : null,
+  ...(ldaGz ? { whiteningEncoding: 'gzip' as const } : {}),
 };
 fs.writeFileSync(path.join(searchDir, 'manifest.json'), JSON.stringify(manifest, null, 1));
 // Earlier builds.
-for (const f of fs.readdirSync(searchDir)) if (f !== 'manifest.json' && f !== files.bundle && f !== files.vectors) fs.rmSync(path.join(searchDir, f));
+for (const f of fs.readdirSync(searchDir)) if (f !== 'manifest.json' && !Object.values(files).includes(f)) fs.rmSync(path.join(searchDir, f));
 
 const mb = (n: number) => `${(n / 1e6).toFixed(1)} MB`;
-console.log(`search index ${hash}: ${docs.length} clips, ${pages.length} pages, ${Object.keys(sites).length} sites; text ${mb(json.length)}, vectors ${mb(vectors?.byteLength ?? 0)} (${mb(vecGz?.byteLength ?? 0)} gzipped)`);
+console.log(
+  `search index ${hash}: ${docs.length} clips, ${pages.length} pages, ${Object.keys(sites).length} sites; text ${mb(json.length)}, vectors ${mb(vectors?.byteLength ?? 0)} (${mb(vecGz?.byteLength ?? 0)} gzipped), whitening ${mb(ldaGz?.byteLength ?? 0)}`,
+);
 const typed = pages.filter((p) => p.projectTypes.length).length;
 console.log(`  ${typed}/${pages.length} pages have a project type, ${pages.filter((p) => p.sectors.length).length} a sector`);
 
@@ -138,5 +148,6 @@ if (process.argv.includes('--upload')) {
   };
   await put(manifest.bundle, json, 'application/json');
   if (manifest.vectors && vecGz) await put(manifest.vectors, vecGz, 'application/octet-stream');
+  if (manifest.whitening && ldaGz) await put(manifest.whitening, ldaGz, 'application/octet-stream');
   await put('media/search/manifest.json', JSON.stringify(manifest), 'application/json');
 }

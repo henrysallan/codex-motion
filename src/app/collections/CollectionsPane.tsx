@@ -18,6 +18,7 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { Fragment, useCallback, useMemo, useRef, useState } from 'react';
@@ -42,6 +43,7 @@ import {
   openFolder,
   renameCollection,
   renameFolder,
+  searchFeed,
   setActiveTarget,
   updatePrefs,
   useStore,
@@ -720,6 +722,7 @@ function CollectionEntry({
   const menuItems: MenuEntry[] = [
     { label: 'Open', icon: <FolderOpen size={15} />, onSelect: () => openCollection(c.id) },
     { label: target ? 'Clear active target' : 'Set as active target', icon: <Crosshair size={15} />, onSelect: () => setActiveTarget(target ? null : c.id) },
+    { label: 'Find clips that fit', icon: <Sparkles size={15} />, disabled: !count, onSelect: () => searchFeed({ board: c.id }) },
     { label: 'Rename', icon: <Pencil size={15} />, onSelect: onRename },
     ...(up ? [{ label: `Move out of “${up.name}”`, icon: <FolderUp size={15} />, onSelect: () => onMoveOut(up.parentId && folders[up.parentId] ? up.parentId : null) }] : []),
     {

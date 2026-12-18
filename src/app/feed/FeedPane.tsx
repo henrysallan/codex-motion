@@ -20,7 +20,7 @@ import type { AssetRecord } from '../../data/model.ts';
 import type { OverlayRect, ViewItem } from '../../engine/protocol.ts';
 import { describeClips, useFeedSearch, useSearch } from '../../search/client.ts';
 import { uploadDoc } from '../../search/docs.ts';
-import { cleared, hasText, type PoolItem } from '../../search/engine.ts';
+import { type BoardItem, cleared, hasText, type PoolItem } from '../../search/engine.ts';
 import { Button, IconButton } from '../../ui/controls.tsx';
 import { Menu, Popover, useMenu } from '../../ui/popover.tsx';
 import { engine } from '../engine.ts';
@@ -102,8 +102,26 @@ export function FeedPane() {
     [order],
   );
   const exclude = useMemo(() => (hideAdded ? [...collected] : null), [hideAdded, collected]);
-  useFeedSearch(pool, query, exclude);
+  // With a board picked (/board), its clips go with the search, each with
+  // the frame it's in (the first, if it's on the board twice). Keyed by
+  // content, so edits elsewhere, or moving clips around, don't re-run it.
+  const boardKey = useMemo(() => {
+    if (!query.board) return null;
+    const frameOf = new Map<string, string | null>();
+    const on = Object.values(placements)
+      .filter((p) => p.collectionId === query.board)
+      .sort((a, b) => a.addedAt - b.addedAt || a.z - b.z);
+    for (const p of on) if (!frameOf.has(p.assetId)) frameOf.set(p.assetId, p.frameId ?? null);
+    return JSON.stringify([...frameOf].sort((a, b) => (a[0] < b[0] ? -1 : 1)));
+  }, [query.board, placements]);
+  const boardAssets = useMemo<BoardItem[] | null>(
+    () => (boardKey === null ? null : (JSON.parse(boardKey) as [string, string | null][]).map(([id, frame]) => ({ id, frame }))),
+    [boardKey],
+  );
+  const board = useStore((s) => (s.feedQuery.board ? s.collections[s.feedQuery.board] : null));
+  useFeedSearch(pool, query, exclude, boardAssets);
   const result = useSearch((s) => s.result);
+  const looksOn = useSearch((s) => !!s.info?.model);
   const searching = isSearching(query);
   const visible = useMemo(() => {
     if ((searching || query.sort === 'newest') && result) return result.ids.map((id) => assets[id]).filter((a): a is AssetRecord => !!a);
@@ -357,9 +375,15 @@ export function FeedPane() {
       {searching && result && visible.length === 0 && (
         <div className="feed-empty">
           <SearchX size={18} />
-          <p>No clips match{query.fuzziness < 1 ? ` at “${fuzzStop(query.fuzziness).label}”` : ''}.</p>
+          {board && result.board && result.board.clips === 0 ? (
+            <p>“{board.name}” is empty. Add a few clips to it and the Feed can find more like them.</p>
+          ) : board && result.board && !result.board.compared && !result.board.tagged && looksOn ? (
+            <p>None of the clips on “{board.name}” have been analysed yet, so there’s nothing to compare them with.</p>
+          ) : (
+            <p>No clips match{query.fuzziness < 1 ? ` at “${fuzzStop(query.fuzziness).label}”` : ''}.</p>
+          )}
           <div className="row">
-            {query.fuzziness < 1 && (hasText(query) || query.similar.length > 0) && (
+            {query.fuzziness < 1 && (hasText(query) || query.similar.length > 0 || (!!board && !!(result.board?.compared || result.board?.tagged))) && (
               <Button size="sm" onClick={() => setFeedQuery({ fuzziness: Math.min(1, query.fuzziness + 0.25) })}>
                 Loosen
               </Button>

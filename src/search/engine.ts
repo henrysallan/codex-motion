@@ -23,10 +23,18 @@
 //   centroid of the best text matches ("more like these"). Scores are
 //   standardised per query, because raw text-to-image cosines sit in a narrow
 //   band; fuzziness lowers the z-score a clip needs to get in on looks alone.
+// - A board (one of the user's collections) ranks the pool by how well each
+//   clip would fit on it, and leaves out what's already there. The board's
+//   clips fall into strands: its frames, else a spherical k-means over their
+//   vectors. A clip scores by the strand it fits best plus the board as a
+//   whole, each by look (the strand's direction from the library, whitened:
+//   src/search/whiten.ts) and by the tags the strand's clips have in common,
+//   and the order takes turns between strands. See BOARD_FIT.
 //
 // Text matches rank first by default; strong visual matches interleave.
 
 import type { PackedVectors, SearchBundle, SearchDoc, SearchPage } from './bundle.ts';
+import { type Whitening, whitened } from './whiten.ts';
 import { aspectOf, colorsOf, durationOf, FACETS, type FacetKey, facetByAlias, fixedOrder, valueLabel } from './taxonomy.ts';
 
 const FACET_KEYS = FACETS.map((f) => f.key);
@@ -57,14 +65,17 @@ export interface SearchQuery {
   notFilters: Partial<Record<FacetKey, string[]>>;
   // Asset ids: rank by looking like these.
   similar: string[];
+  // A collection id: rank by fitting that board. Its clips come with the
+  // search (opts.board), since the index doesn't know the boards.
+  board: string | null;
   fuzziness: number;
   sort: SortMode;
 }
 
-export const emptyQuery = (): SearchQuery => ({ text: '', pills: [], nextOp: null, filters: {}, notFilters: {}, similar: [], fuzziness: 0.5, sort: 'relevance' });
+export const emptyQuery = (): SearchQuery => ({ text: '', pills: [], nextOp: null, filters: {}, notFilters: {}, similar: [], board: null, fuzziness: 0.5, sort: 'relevance' });
 
 // A patch that clears the search but keeps fuzziness and sort.
-export const cleared = (): Partial<SearchQuery> => ({ text: '', pills: [], nextOp: null, filters: {}, notFilters: {}, similar: [] });
+export const cleared = (): Partial<SearchQuery> => ({ text: '', pills: [], nextOp: null, filters: {}, notFilters: {}, similar: [], board: null });
 
 // Does the query have words to rank by (pills or typed text)?
 export const hasText = (q: Pick<SearchQuery, 'text' | 'pills'>) => !!q.text.trim() || (q.pills ?? []).some((p) => !p.neg);
@@ -136,8 +147,47 @@ export interface SearchResult {
   parsed: { facet: FacetKey; raw: string; value: string | null; neg: boolean }[];
   // The typed text this result answers, so the bar can tell a stale one.
   text: string;
+  // With a board: how many clips it has, and how many of them can be
+  // compared by look (0 until the vectors arrive, or if none have one), how
+  // many by their tags, into how many strands, and whether by the
+  // whitening (else from the library's mean).
+  board: { clips: number; compared: number; tagged: number; strands: number; whitened: boolean } | null;
   ms: number;
 }
+
+// A clip on a board, and the frame it's in (null: loose on the board).
+export interface BoardItem {
+  id: string;
+  frame: string | null;
+}
+
+// How a board scores the pool: per doc, its fit (a z-score; -9 for a doc it
+// can't judge) and the strand it fits best, with each strand's share of the
+// board.
+interface BoardFit {
+  key: string;
+  fit: Float32Array;
+  strand: Uint8Array;
+  share: Float32Array;
+}
+
+// How a board's fit is put together, tuned offline with
+// scripts/board-eval.ts (which changes these to try others). Over three
+// seeds of 36 boards from the production index, as set here it finds 2.5x
+// as many clips sharing a board's theme in its top 50 as the board's mean
+// vector does.
+export const BOARD_FIT = {
+  // Of a strand's (and the whole board's) score, the share that comes from
+  // shared tags rather than look. 0.15 finds a little more than none; 0.3
+  // finds no more, and costs boards of two looks their balance (the rarer
+  // look's share of the top 50 against the commoner's, 0.28 down to 0.20).
+  tags: 0.15,
+  // Of a clip's fit, the share from its best strand; the rest is the whole
+  // board.
+  strand: 0.7,
+  // The board's most telling tags that count, by tf-idf.
+  tagTerms: 24,
+};
 
 // ---- text ------------------------------------------------------------------------
 
@@ -422,6 +472,15 @@ export class SearchIndex {
   private semCache: { key: string; z: Float32Array } | null = null;
   private prfCache: { key: string; z: Float32Array } | null = null;
   private simCache: { key: string; z: Float32Array } | null = null;
+  private boardCache: BoardFit | null = null;
+  // The mean of every vector in the bundle.
+  private centre: Float32Array | null = null;
+  private whitening: Whitening | null = null;
+  // Each pool doc's tags as ids (CSR), and how many docs carry each.
+  private tagIds = new Map<string, number>();
+  private tagStart = new Int32Array(1);
+  private tagVals = new Int32Array(0);
+  private tagDf = new Int32Array(0);
   private excludeCache: { ids: ReadonlySet<string> | undefined; mask: Uint8Array } | null = null;
 
   constructor(bundle: SearchBundle, vectors: PackedVectors | null) {
@@ -441,7 +500,14 @@ export class SearchIndex {
   // Vectors that arrived after the text (they're the bigger download).
   setVectors(vectors: PackedVectors): void {
     this.vectors = vectors;
-    this.semCache = this.prfCache = this.simCache = null;
+    this.semCache = this.prfCache = this.simCache = this.boardCache = this.centre = null;
+  }
+
+  // The library's mean and inverse covariance, for boards; it comes when
+  // the first board is searched.
+  setWhitening(w: Whitening | null): void {
+    this.whitening = w && this.vectors && w.dims === this.vectors.dims ? w : null;
+    this.boardCache = null;
   }
 
   // From the bundle, else from the doc the app built (`extra`); null when
@@ -487,6 +553,9 @@ export class SearchIndex {
   private build(pool: PoolItem[]): void {
     const fieldTokens: string[][][] = [];
     const facetValues: string[][][] = FACET_KEYS.map(() => []);
+    const tagIds = new Map<string, number>();
+    const tagStart: number[] = [];
+    const tagVals: number[] = [];
     this.revs = new Map(pool.filter((p) => p.extra).map((p) => [p.id, p.extra!.rev]));
     let pageKeys = 0;
     this.docs = pool.map((item) => {
@@ -517,6 +586,12 @@ export class SearchIndex {
       }
       if (colors.size) f.color = [...colors];
       FACET_KEYS.forEach((k, fi) => facetValues[fi].push(f[k] ?? []));
+      tagStart.push(tagVals.length);
+      for (const t of new Set(tags)) {
+        let id = tagIds.get(t);
+        if (id === undefined) tagIds.set(t, (id = tagIds.size));
+        tagVals.push(id);
+      }
 
       // Page fields repeat for every clip on the page: tokenise them once.
       const pageToks = !page ? null : own ? pageTokensOf(page, own.siteName) : this.pageTokens(d!.page);
@@ -540,6 +615,12 @@ export class SearchIndex {
     });
     const n = this.docs.length;
     this.docIndex = new Map(this.docs.map((d, i) => [d.id, i]));
+    tagStart.push(tagVals.length);
+    this.tagIds = tagIds;
+    this.tagStart = Int32Array.from(tagStart);
+    this.tagVals = Int32Array.from(tagVals);
+    this.tagDf = new Int32Array(tagIds.size);
+    for (const t of this.tagVals) this.tagDf[t]++;
 
     // BM25F: per doc and term, sum each field's length-normalised count.
     const avg = FIELDS.map((_, f) => fieldTokens.reduce((s, ft) => s + ft[f].length, 0) / Math.max(1, n) || 1);
@@ -590,7 +671,7 @@ export class SearchIndex {
       });
       return { values, ids, folded, start, vals: Int32Array.from(vals), pool };
     });
-    this.semCache = this.prfCache = this.simCache = this.excludeCache = null;
+    this.semCache = this.prfCache = this.simCache = this.boardCache = this.excludeCache = null;
   }
 
   // ---- query terms ------------------------------------------------------------------
@@ -662,7 +743,11 @@ export class SearchIndex {
   // queryVector: the embedded text; undefined while it's on its way, null
   // when there is none to be had.
   // partial: the vector covers only some of the text (the rest is on its way).
-  search(q: SearchQuery, opts: { queryVector?: Float32Array | null; partial?: boolean; exclude?: ReadonlySet<string> } = {}): SearchResult {
+  // board: the clips on q.board; without them the board is ignored.
+  search(
+    q: SearchQuery,
+    opts: { queryVector?: Float32Array | null; partial?: boolean; exclude?: ReadonlySet<string>; board?: readonly BoardItem[] | null } = {},
+  ): SearchResult {
     const t0 = performance.now();
     const docs = this.docs;
     const n = docs.length;
@@ -891,6 +976,28 @@ export class SearchIndex {
       if (this.simCache?.key !== key) this.simCache = { key, z: this.zScores(this.centroid(similarRows)) };
       sim = this.simCache.z;
     }
+    // The board: what's on it, and how the rest would fit.
+    let onBoard: Set<string> | null = null;
+    let fit: BoardFit | null = null;
+    let boardInfo: SearchResult['board'] = null;
+    if (q.board && opts.board) {
+      // One entry per clip, in the first frame it's in.
+      const frameOf = new Map<string, string | null>();
+      for (const it of opts.board) if (!frameOf.has(it.id)) frameOf.set(it.id, it.frame);
+      onBoard = new Set(frameOf.keys());
+      const clips = [...frameOf].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([id, frame]) => {
+        const row = this.bundleRow.get(id);
+        return { id, frame, row: row !== undefined && this.vectors && this.vectors.scales[row] > 0 ? row : -1, tags: this.tagsOf(id) };
+      });
+      const compared = clips.filter((c) => c.row >= 0).length;
+      const tagged = clips.filter((c) => c.tags.length).length;
+      if (compared || tagged) {
+        const key = `${this.whitening ? 'w' : 'c'}|${clips.map((c) => `${c.id}:${c.row}:${c.frame ?? ''}:${c.tags.length}`).join(',')}`;
+        if (this.boardCache?.key !== key) this.boardCache = this.boardFit(key, clips);
+        fit = this.boardCache;
+      }
+      boardInfo = { clips: onBoard.size, compared, tagged, strands: fit?.share.length ?? 0, whitened: compared > 0 && !!this.whitening };
+    }
 
     // Fuzziness sets how far above the crowd a clip must look to get in on
     // looks alone: nothing at Exact, the top ~0.1% at 0.35, ~10% at 1.
@@ -919,6 +1026,14 @@ export class SearchIndex {
           continue;
         } else s += 0.8 * sim[i];
         if (!textOn) match[i] = 2;
+      }
+      if (onBoard) {
+        if (onBoard.has(docs[i].id) || !fit || fit.fit[i] < tauSim) {
+          match[i] = 0;
+          continue;
+        }
+        s += 0.8 * fit.fit[i];
+        if (!textOn && !similarRows.length) match[i] = 2;
       }
       score[i] = s;
     }
@@ -951,9 +1066,9 @@ export class SearchIndex {
     }
     const pos = this.pos;
     if (q.sort === 'newest') hits.sort((a, b) => docs[b].year - docs[a].year || docs[b].added - docs[a].added || pos[a] - pos[b]);
-    else if (q.sort === 'relevance' && (textOn || similarRows.length)) {
+    else if (q.sort === 'relevance' && (textOn || similarRows.length || fit)) {
       hits.sort((a, b) => score[b] - score[a] || pos[a] - pos[b]);
-      spread(hits, score, docs);
+      spread(hits, score, docs, fit);
     }
     else hits.sort((a, b) => pos[a] - pos[b]);
 
@@ -966,6 +1081,7 @@ export class SearchIndex {
       semantic,
       parsed: resolved,
       text: q.text,
+      board: boardInfo,
       ms: performance.now() - t0,
     };
   }
@@ -995,28 +1111,188 @@ export class SearchIndex {
 
   // Cosine of every doc's vector with `v`, as z-scores over the pool.
   private zScores(v: Float32Array): Float32Array {
+    return this.zScoresMany([v])[0];
+  }
+
+  // The same for several vectors in one pass over the pool's vectors.
+  private zScoresMany(vs: Float32Array[]): Float32Array[] {
     const { dims, scales, data } = this.vectors!;
     const docs = this.docs;
-    const out = new Float32Array(docs.length);
-    let sum = 0;
-    let sq = 0;
+    const nv = vs.length;
+    const out = vs.map(() => new Float32Array(docs.length));
+    const sum = new Float64Array(nv);
+    const sq = new Float64Array(nv);
     let m = 0;
     for (let i = 0; i < docs.length; i++) {
       const r = docs[i].vrow;
       if (r < 0 || !scales[r]) continue;
-      let s = 0;
       const o = r * dims;
-      for (let k = 0; k < dims; k++) s += v[k] * data[o + k];
-      s *= scales[r];
+      for (let j = 0; j < nv; j++) {
+        const v = vs[j];
+        let s = 0;
+        for (let k = 0; k < dims; k++) s += v[k] * data[o + k];
+        s *= scales[r];
+        out[j][i] = s;
+        sum[j] += s;
+        sq[j] += s * s;
+      }
+      m++;
+    }
+    return out.map((o, j) => {
+      const mean = sum[j] / Math.max(1, m);
+      const sd = Math.sqrt(Math.max(1e-12, sq[j] / Math.max(1, m) - mean * mean));
+      for (let i = 0; i < docs.length; i++) o[i] = docs[i].vrow >= 0 ? (o[i] - mean) / sd : -9;
+      return o;
+    });
+  }
+
+  // A bundle row's vector, dequantised and normalised.
+  private unit(r: number): Float32Array {
+    const { dims, scales, data } = this.vectors!;
+    const v = new Float32Array(dims);
+    let norm = 0;
+    for (let k = 0; k < dims; k++) norm += (v[k] = data[r * dims + k] * scales[r]) ** 2;
+    norm = Math.sqrt(norm) || 1;
+    for (let k = 0; k < dims; k++) v[k] /= norm;
+    return v;
+  }
+
+  // The library's mean vector, the look every clip shares a little of.
+  private libraryCentre(): Float32Array {
+    if (this.whitening) return this.whitening.mean;
+    if (this.centre) return this.centre;
+    const { dims, scales, data } = this.vectors!;
+    const c = new Float32Array(dims);
+    const n = scales.length;
+    for (let r = 0; r < n; r++) if (scales[r]) for (let k = 0; k < dims; k++) c[k] += data[r * dims + k] * scales[r];
+    for (let k = 0; k < dims; k++) c[k] /= n || 1;
+    return (this.centre = c);
+  }
+
+  // A clip's tags as ids in the pool's tag column: from the pool, else from
+  // the bundle (a board's clip needn't be in the Feed).
+  private tagsOf(id: string): number[] {
+    const i = this.docIndex.get(id);
+    if (i !== undefined) return Array.from(this.tagVals.subarray(this.tagStart[i], this.tagStart[i + 1]));
+    const row = this.bundleRow.get(id);
+    if (row === undefined) return [];
+    return this.bundle.docs[row].tags.map((t) => this.tagIds.get(t)).filter((t): t is number => t !== undefined);
+  }
+
+  // How much each doc shares the tags most telling of `lists` (one per
+  // clip): the BOARD_FIT.tagTerms tags with the highest share of the clips
+  // times idf, summed over the doc's tags, as z-scores. Null without tags.
+  private tagScores(lists: number[][]): Float32Array | null {
+    const withTags = lists.filter((l) => l.length);
+    if (!withTags.length) return null;
+    const n = this.docs.length;
+    const tf = new Map<number, number>();
+    for (const l of withTags) for (const t of l) tf.set(t, (tf.get(t) ?? 0) + 1);
+    const top = [...tf]
+      .map(([t, c]) => [t, (c / withTags.length) * Math.log(n / Math.max(1, this.tagDf[t]))] as const)
+      .filter(([, w]) => w > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, BOARD_FIT.tagTerms);
+    if (!top.length) return null;
+    const weight = new Float32Array(this.tagDf.length);
+    for (const [t, w] of top) weight[t] = w;
+    const out = new Float32Array(n);
+    let sum = 0;
+    let sq = 0;
+    for (let i = 0; i < n; i++) {
+      let s = 0;
+      for (let j = this.tagStart[i]; j < this.tagStart[i + 1]; j++) s += weight[this.tagVals[j]];
       out[i] = s;
       sum += s;
       sq += s * s;
+    }
+    const mean = sum / Math.max(1, n);
+    const sd = Math.sqrt(Math.max(1e-12, sq / Math.max(1, n) - mean * mean));
+    for (let i = 0; i < n; i++) out[i] = (out[i] - mean) / sd;
+    return out;
+  }
+
+  // How well each doc would fit a board. The board's clips fall into
+  // strands (its frames, else by look); a clip scores by the strand it fits
+  // best (BOARD_FIT.strand) and the board as a whole (the rest): close to
+  // one part of the board is enough, and one between parts gains a little.
+  // A strand's score is its look and its tags (BOARD_FIT.tags). Its look is
+  // the direction from the library's mean to the strand's, whitened when
+  // the whitening has come, so what every clip shares (and the clips that
+  // look a bit like everything) counts for nothing. Clips without vectors,
+  // on the board or off it, go by tags alone. The blend is then put back in
+  // z-scores over the clips that aren't on the board, so the fuzziness bar
+  // means what it does for Similar: a board's own clips are far above the
+  // crowd, and in a small library they'd stretch the scale until nothing
+  // else reached the bar.
+  private boardFit(key: string, clips: { id: string; frame: string | null; row: number; tags: number[] }[]): BoardFit {
+    const n = this.docs.length;
+    const looks = clips.filter((c) => c.row >= 0);
+    const T = BOARD_FIT.tags;
+    let strands: Strand[] = [];
+    let visWhole: Float32Array | null = null;
+    let visParts: Float32Array[] = [];
+    if (looks.length) {
+      const vs = looks.map((c) => this.unit(c.row));
+      strands = boardStrands(
+        vs,
+        looks.map((c) => c.frame),
+      );
+      const mid = this.libraryCentre();
+      const w = this.whitening;
+      const direction = (members: number[]) => {
+        const m = new Float32Array(mid.length);
+        for (const i of members) for (let k = 0; k < m.length; k++) m[k] += vs[i][k] / members.length;
+        if (w) return whitened(w, m);
+        for (let k = 0; k < m.length; k++) m[k] -= mid[k];
+        return m;
+      };
+      const all = vs.map((_, i) => i);
+      [visWhole, ...visParts] = this.zScoresMany([direction(all), ...(strands.length > 1 ? strands.map((st) => direction(st.members)) : [])]);
+    }
+    const tagWhole = this.tagScores(clips.map((c) => c.tags));
+    const tagParts = strands.length > 1 ? strands.map((st) => this.tagScores(st.members.map((i) => looks[i].tags))) : [];
+    const mix = (vis: number, tag: Float32Array | null, i: number) => (tag ? (1 - T) * vis + T * tag[i] : vis);
+
+    const fit = new Float32Array(n);
+    const strand = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const seen = visWhole && this.docs[i].vrow >= 0;
+      if (!seen) {
+        fit[i] = tagWhole ? tagWhole[i] : -9;
+        continue;
+      }
+      const whole = mix(visWhole![i], tagWhole, i);
+      if (visParts.length < 2) {
+        fit[i] = whole;
+        continue;
+      }
+      let best = -Infinity;
+      for (let c = 0; c < visParts.length; c++) {
+        const sc = mix(visParts[c][i], tagParts[c], i);
+        if (sc > best) {
+          best = sc;
+          strand[i] = c;
+        }
+      }
+      fit[i] = BOARD_FIT.strand * best + (1 - BOARD_FIT.strand) * whole;
+    }
+    const on = new Set(clips.map((c) => c.id));
+    let m = 0;
+    let sum = 0;
+    let sq = 0;
+    for (let i = 0; i < n; i++) {
+      if (fit[i] <= -8 || on.has(this.docs[i].id)) continue;
+      sum += fit[i];
+      sq += fit[i] * fit[i];
       m++;
     }
-    const mean = sum / Math.max(1, m);
-    const sd = Math.sqrt(Math.max(1e-12, sq / Math.max(1, m) - mean * mean));
-    for (let i = 0; i < docs.length; i++) out[i] = docs[i].vrow >= 0 ? (out[i] - mean) / sd : -9;
-    return out;
+    if (m > 1) {
+      const mean = sum / m;
+      const sd = Math.sqrt(Math.max(1e-12, sq / m - mean * mean));
+      for (let i = 0; i < n; i++) if (fit[i] > -8) fit[i] = (fit[i] - mean) / sd;
+    }
+    return { key, fit, strand, share: visParts.length > 1 ? Float32Array.from(strands, (st) => st.members.length / looks.length) : new Float32Array(0) };
   }
 
   // Weighted mean of bundle rows' vectors, normalised.
@@ -1070,17 +1346,142 @@ export class SearchIndex {
   }
 }
 
+// The mean of unit vectors, normalised.
+function meanUnit(vs: Float32Array[]): Float32Array {
+  const c = new Float32Array(vs[0].length);
+  for (const v of vs) for (let k = 0; k < c.length; k++) c[k] += v[k];
+  let norm = 0;
+  for (const x of c) norm += x * x;
+  norm = Math.sqrt(norm) || 1;
+  for (let k = 0; k < c.length; k++) c[k] /= norm;
+  return c;
+}
+
+const dot = (a: Float32Array, b: Float32Array) => {
+  let s = 0;
+  for (let k = 0; k < a.length; k++) s += a[k] * b[k];
+  return s;
+};
+
+// A strand of a board: the centre of its clips' unit vectors, and which
+// clips they are.
+export interface Strand {
+  centre: Float32Array;
+  members: number[];
+}
+
+const MAX_STRANDS = 6;
+
+// The strand whose centre each clip is nearest.
+const nearest = (v: Float32Array, strands: Strand[]) => {
+  let best = 0;
+  for (let c = 1; c < strands.length; c++) if (dot(v, strands[c].centre) > dot(v, strands[best].centre)) best = c;
+  return best;
+};
+
+// A board's clips as a few strands of look: spherical k-means, k about
+// sqrt(n / 2) up to 6, seeded from the clip nearest the middle and then
+// each clip farthest from the seeds so far, so the result is the same every
+// time. A strand of one clip, on a board big enough to have real ones, is
+// an outlier: it joins its nearest strand.
+export function strandsOf(vs: Float32Array[]): Strand[] {
+  const n = vs.length;
+  const k = n < 4 ? 1 : Math.min(MAX_STRANDS, Math.round(Math.sqrt(n / 2)));
+  const mid = meanUnit(vs);
+  if (k === 1) return [{ centre: mid, members: vs.map((_, i) => i) }];
+  let first = 0;
+  vs.forEach((v, i) => dot(v, mid) > dot(vs[first], mid) && (first = i));
+  let centres = [vs[first]];
+  const near = vs.map((v) => dot(v, vs[first]));
+  while (centres.length < k) {
+    let far = 0;
+    near.forEach((s, i) => s < near[far] && (far = i));
+    centres.push(vs[far]);
+    vs.forEach((v, i) => (near[i] = Math.max(near[i], dot(v, vs[far]))));
+  }
+  const label = new Int32Array(n);
+  for (let iter = 0; iter < 12; iter++) {
+    let moved = false;
+    vs.forEach((v, i) => {
+      let best = 0;
+      for (let c = 1; c < centres.length; c++) if (dot(v, centres[c]) > dot(v, centres[best])) best = c;
+      if (best !== label[i]) moved = true;
+      label[i] = best;
+    });
+    const sizes = centres.map((_, c) => label.filter((l) => l === c).length);
+    // Empty strands go; so do outliers, which fold into their nearest real strand.
+    const keep = centres.map((_, c) => sizes[c] > (n < 8 ? 0 : 1));
+    if (keep.some((x) => !x) && keep.some((x) => x)) {
+      const map = new Int32Array(centres.length).fill(-1);
+      let next = 0;
+      keep.forEach((x, c) => x && (map[c] = next++));
+      centres = centres.filter((_, c) => keep[c]);
+      vs.forEach((v, i) => {
+        if (map[label[i]] >= 0) label[i] = map[label[i]];
+        else {
+          let best = 0;
+          for (let c = 1; c < centres.length; c++) if (dot(v, centres[c]) > dot(v, centres[best])) best = c;
+          label[i] = best;
+        }
+      });
+      moved = true;
+    }
+    centres = centres.map((_, c) => meanUnit(vs.filter((__, i) => label[i] === c)));
+    if (!moved && iter > 0) break;
+  }
+  return centres.map((centre, c) => ({ centre, members: vs.flatMap((_, i) => (label[i] === c ? [i] : [])) }));
+}
+
+// The strands of a board whose clips may sit in frames: each frame with two
+// or more clips is a strand of its own, since whoever made the board
+// grouped them on purpose (the biggest six). Clips outside those frames
+// make strands of their own by look when there are four or more of them,
+// and otherwise join the frame they're nearest. Without frames, by look.
+export function boardStrands(vs: Float32Array[], frames: readonly (string | null)[]): Strand[] {
+  const groups = new Map<string, number[]>();
+  frames.forEach((f, i) => f && (groups.get(f) ?? groups.set(f, []).get(f)!).push(i));
+  const framed = [...groups.values()].filter((g) => g.length >= 2).sort((a, b) => b.length - a.length || a[0] - b[0]);
+  if (!framed.length) return strandsOf(vs);
+  const strands: Strand[] = framed.slice(0, MAX_STRANDS).map((members) => ({ centre: meanUnit(members.map((i) => vs[i])), members: [...members] }));
+  const taken = new Set(strands.flatMap((st) => st.members));
+  const loose = vs.map((_, i) => i).filter((i) => !taken.has(i));
+  const join = (ids: number[]) => {
+    for (const i of ids) strands[nearest(vs[i], strands)].members.push(i);
+  };
+  const room = MAX_STRANDS - strands.length;
+  if (loose.length >= 4 && room > 0) {
+    // Their own strands, the biggest that fit; the rest join the nearest.
+    const own = strandsOf(loose.map((i) => vs[i]))
+      .map((st) => st.members.map((j) => loose[j]))
+      .sort((a, b) => b.length - a.length);
+    const kept = own.slice(0, room);
+    strands.push(...kept.map((members) => ({ centre: meanUnit(members.map((i) => vs[i])), members })));
+    join(own.slice(room).flat());
+  } else join(loose);
+  for (const st of strands) st.members.sort((a, b) => a - b);
+  return strands;
+}
+
 // One project page can hold hundreds of near-identical clips. Each clip
 // after a page's first gives up SPREAD of its score per sibling ranked above
-// it, so other projects get a look in; a strong page still leads.
+// it, so other projects get a look in; a strong page still leads. With a
+// board, strands take turns the same way, a strand giving up less the more
+// of the board it is.
 const SPREAD = 0.3;
-function spread(hits: number[], score: Float32Array, docs: Doc[]): void {
+const STRAND_SPREAD = 0.06;
+function spread(hits: number[], score: Float32Array, docs: Doc[], fit?: BoardFit | null): void {
   const seen = new Map<number, number>();
+  const strandSeen = new Int32Array(MAX_STRANDS);
+  const k = fit?.share.length ?? 0;
   const eff = new Float32Array(hits.length);
-  hits.forEach((i, k) => {
+  hits.forEach((i, j) => {
     const r = seen.get(docs[i].page) ?? 0;
     seen.set(docs[i].page, r + 1);
-    eff[k] = score[i] - SPREAD * r;
+    eff[j] = score[i] - SPREAD * r;
+    if (fit && k > 1) {
+      const c = fit.strand[i];
+      eff[j] -= (STRAND_SPREAD * strandSeen[c]++) / (fit.share[c] * k);
+    }
   });
   const order = hits.map((_, k) => k).sort((a, b) => eff[b] - eff[a] || a - b);
   const sorted = order.map((k) => hits[k]);

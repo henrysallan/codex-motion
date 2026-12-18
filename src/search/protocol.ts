@@ -1,6 +1,6 @@
 // Messages between the app and the search worker.
 
-import type { ClipInfo, PoolItem, SearchQuery, SearchResult } from './engine.ts';
+import type { BoardItem, ClipInfo, PoolItem, SearchQuery, SearchResult } from './engine.ts';
 
 export interface IndexInfo {
   // Clips the bundle covers; 0 when there is no bundle (name search only).
@@ -19,8 +19,8 @@ export type ToSearch =
   // there is none. exclude: ids to leave out (null: none); sent only when
   // it changes.
   // partial: the vector stands in for some of the query's text, the rest
-  // still embedding.
-  | { type: 'query'; seq: number; query: SearchQuery; vector: Float32Array | null | undefined; partial?: boolean; exclude?: string[] | null }
+  // still embedding. board: the clips on query.board, when it has one.
+  | { type: 'query'; seq: number; query: SearchQuery; vector: Float32Array | null | undefined; partial?: boolean; exclude?: string[] | null; board?: BoardItem[] | null }
   // Metadata for the Feed's database view; answered once the bundle loads.
   | { type: 'describe'; ids: string[] };
 

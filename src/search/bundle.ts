@@ -9,6 +9,9 @@
 //                      gzipped when the manifest says so (the CDN doesn't
 //                      compress binary), and named for its own content, so
 //                      a rebuild that changes only text keeps its URL
+//   <hash>.lda         the library's mean and inverse covariance, for
+//                      fitting boards (src/search/whiten.ts); gzipped
+//                      when the manifest says so
 //
 // The two content-hashed files never change, so they cache forever.
 
@@ -24,6 +27,9 @@ export interface SearchManifest {
   dims: number;
   // How the vectors file is stored; absent: raw.
   vectorsEncoding?: 'gzip';
+  // The whitening file for board search, if built; and how it's stored.
+  whitening?: string | null;
+  whiteningEncoding?: 'gzip';
 }
 
 // A vectors file's bytes, as the manifest says they're stored.

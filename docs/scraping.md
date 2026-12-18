@@ -29,7 +29,7 @@ Standing rules:
 | 6. Upload | `node --env-file=.env.local scripts/upload-library.ts` | Sends local proxies to R2 through the media Worker. Don't pass `--verify-remote` routinely: it sends a request per file (see Gotchas). |
 | 7. Register | `node scripts/pipeline/register-rows.mjs <host> …`, then the SQL below per part | Publishes asset rows as JSON parts through the Worker and prints their URLs. |
 | 8. Prune | `node scripts/pipeline/prune.mjs --delete` | Checks every local proxy against R2 by size and deletes the verified proxies and their originals. Anything not in R2 is kept. |
-| 9. Index | `node --env-file=.env.local scripts/search-index.ts --upload` | Once all of a batch is registered, and with Henry's OK. The manifest goes up last, so a failed run never goes live; just re-run it. |
+| 9. Index | `node --env-file=.env.local scripts/search-index.ts --upload` | Once all of a batch is registered, and with Henry's OK. The manifest goes up last, so a failed run never goes live; just re-run it. It also builds board search's whitening (a few seconds). |
 
 **Register SQL** (Supabase project `nmmddnszqlrplwvcqgdn`, through the Supabase MCP `execute_sql`): first `create extension if not exists http with schema extensions;`, then for each part URL:
 

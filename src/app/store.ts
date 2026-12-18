@@ -478,9 +478,10 @@ export function setFeedQuery(patch: Partial<SearchQuery>): void {
 }
 
 // Shows the Feed narrowed to a search, e.g. every clip for a client:
-// searchFeed({ filters: { client: ['Nike'] } }). Starts from a clean search
-// but keeps the user's fuzziness and sort.
-export function searchFeed(patch: Partial<Pick<SearchQuery, 'text' | 'filters' | 'similar'>>): void {
+// searchFeed({ filters: { client: ['Nike'] } }), or what would fit a board:
+// searchFeed({ board: id }). Starts from a clean search but keeps the
+// user's fuzziness and sort.
+export function searchFeed(patch: Partial<Pick<SearchQuery, 'text' | 'filters' | 'similar' | 'board'>>): void {
   const { feedQuery, panes } = get();
   set({
     feedQuery: { ...emptyQuery(), fuzziness: feedQuery.fuzziness, sort: feedQuery.sort, ...patch },
